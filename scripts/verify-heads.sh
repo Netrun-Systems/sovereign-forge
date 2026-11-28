@@ -1,0 +1,143 @@
+#!/usr/bin/env bash
+# Compare the branch and tag heads of every repository of a GitHub org (or user) with the
+# forge's copy. Read-only: it lists remotes and reads the forge API, and never pushes,
+# creates or deletes anything.
+#
+# Credentials are read from the environment, never from arguments, and are handed to git
+# through GIT_CONFIG_* so they do not appear in `ps`:
+#   GITHUB_TOKEN   token that can read the repositories (read-only is enough)
+#   FORGE_TOKEN    forge access token (read access is enough)
+#   FORGE_USER     forge username that owns FORGE_TOKEN
+# Optional: GITHUB_API (default https://api.github.com), GITHUB_GIT_BASE (default
+# https://github.com; where `git ls-remote` reads GitHub repositories from).
+#
+# usage: verify-heads.sh --github ORG --forge-url https://forge.example.com
+#                        [--forge-owner NAME] [--user] [--include-archived]
+#                        [--status-file PATH]
+#   --github ORG        GitHub organisation (or user, with --user) to read
+#   --forge-owner NAME  forge organisation/user to compare against (default: same as --github)
+#   --include-archived  also compare archived repositories
+#   --status-file PATH  write the summary line to PATH (atomically: temp file, then rename)
+#
+# For each repository, `git ls-remote` on both sides over refs/heads/* and refs/tags/*
+# (HEAD, refs/pull/* and peeled ^{} entries are ignored). Each repository is one of:
+#   match   both sides list the same refs with the same commits
+#   diff    a ref differs, or exists on one side only (ref name and 12-character SHAs printed)
+#   error   a listing or lookup failed; nothing is concluded about that repository
+#   absent  the repository does not exist on the forge
+# Archived repositories are NOT compared by default and are NOT counted as absent_on_forge;
+# they are reported as skipped_archived. With --include-archived they are compared like any
+# other, and one with no forge copy counts as absent_on_forge. (A figure that counts archived
+# repositories as absent equals absent_on_forge + skipped_archived of a default run.)
+#
+# One summary line is printed on stdout, and written to --status-file if given:
+#   summary: listed=N match=N diff=N error=N absent_on_forge=N skipped_archived=N
+# Exit codes: 0 diff=0 and error=0, 1 any error (or the repository list could not be read),
+# 3 no error but at least one diff. absent_on_forge alone does not change the exit code.
+set -Eeuo pipefail
+HERE="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+# shellcheck source=lib.sh
+. "$HERE/lib.sh"
+
+GH_OWNER="" FORGE_URL="" FORGE_OWNER="" GH_IS_USER=0 ARCHIVED=0 STATUS_FILE=""
+GITHUB_API=${GITHUB_API:-https://api.github.com}
+GITHUB_GIT_BASE=${GITHUB_GIT_BASE:-https://github.com}
+while [ $# -gt 0 ]; do
+  case $1 in
+    --github) GH_OWNER=$2; shift 2 ;;
+    --forge-url) FORGE_URL=${2%/}; shift 2 ;;
+    --forge-owner) FORGE_OWNER=$2; shift 2 ;;
+    --user) GH_IS_USER=1; shift ;;
+    --include-archived) ARCHIVED=1; shift ;;
+    --status-file) STATUS_FILE=$2; shift 2 ;;
+    -h|--help) sed -n '2,36p' "$0"; exit 0 ;;
+    *) die "unknown argument: $1" ;;
+  esac
+done
+if [ -z "$GH_OWNER" ] || [ -z "$FORGE_URL" ]; then die "--github and --forge-url are required"; fi
+FORGE_OWNER=${FORGE_OWNER:-$GH_OWNER}
+GITHUB_GIT_BASE=${GITHUB_GIT_BASE%/}
+: "${GITHUB_TOKEN:?set GITHUB_TOKEN (read access to the source repositories)}"
+: "${FORGE_TOKEN:?set FORGE_TOKEN (forge access token)}"
+: "${FORGE_USER:?set FORGE_USER (forge username that owns FORGE_TOKEN)}"
+need git curl jq base64 join
+
+b64() { printf '%s' "$1" | base64 | tr -d '\n'; }
+GH_AUTH="AUTHORIZATION: basic $(b64 "x-access-token:$GITHUB_TOKEN")"
+FG_AUTH="AUTHORIZATION: basic $(b64 "$FORGE_USER:$FORGE_TOKEN")"
+
+# git_as KIND ARGS...: run git with an http.extraheader supplied through the environment.
+git_as() {
+  local kind=$1 hdr; shift
+  if [ "$kind" = gh ]; then hdr=$GH_AUTH; else hdr=$FG_AUTH; fi
+  GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.extraheader GIT_CONFIG_VALUE_0=$hdr GIT_TERMINAL_PROMPT=0 git "$@"
+}
+
+list_repos() { # prints one JSON object per line: name, archived
+  local page=1 url chunk n
+  while :; do
+    if [ "$GH_IS_USER" = 1 ]; then url="$GITHUB_API/users/$GH_OWNER/repos?per_page=100&page=$page&type=owner"
+    else url="$GITHUB_API/orgs/$GH_OWNER/repos?per_page=100&page=$page&type=all"; fi
+    chunk=$(curl -fsS -H "Authorization: Bearer $GITHUB_TOKEN" -H 'Accept: application/vnd.github+json' "$url") || return 1
+    n=$(jq length <<<"$chunk") || return 1
+    [ "$n" -gt 0 ] || break
+    jq -c '.[] | {name, archived}' <<<"$chunk" || return 1
+    page=$((page + 1))
+  done
+}
+
+# heads KIND URL: print "<ref> <sha>" lines for branches and tags, sorted. --refs drops HEAD
+# and peeled entries; refs/pull/* is never requested.
+heads() {
+  local out
+  out=$(git_as "$1" ls-remote --refs "$2" 'refs/heads/*' 'refs/tags/*') || return 1
+  awk 'NF == 2 { print $2, $1 }' <<<"$out" | LC_ALL=C sort
+}
+
+# verify_one NAME: prints DIFF lines on stdout. Return 0 match, 1 error, 3 diff, 4 absent.
+verify_one() {
+  local name=$1 code gh fg
+  code=$(curl -sS -o /dev/null -w '%{http_code}' -H "Authorization: token $FORGE_TOKEN" \
+    "$FORGE_URL/api/v1/repos/$FORGE_OWNER/$name") || return 1
+  case $code in 200) ;; 404) return 4 ;; *) log ERROR "forge lookup of $name returned HTTP $code" >&2; return 1 ;; esac
+  gh=$(heads gh "$GITHUB_GIT_BASE/$GH_OWNER/$name.git") || { log ERROR "could not list the refs of $name on GitHub" >&2; return 1; }
+  fg=$(heads fg "$FORGE_URL/$FORGE_OWNER/$name.git") || { log ERROR "could not list the refs of $name on the forge" >&2; return 1; }
+  [ "$gh" != "$fg" ] || return 0
+  # join on the ref name; "-" marks a side that does not have the ref
+  LC_ALL=C join -a1 -a2 -e - -o '0,1.2,2.2' <(printf '%s\n' "$gh") <(printf '%s\n' "$fg") \
+    | awk -v n="$name" '$2 != $3 { printf "DIFF %s %s github=%s forge=%s\n", n, $1, substr($2, 1, 12), substr($3, 1, 12) }'
+  return 3
+}
+
+# Read the whole repository list before doing anything: a failure inside `< <(list_repos)`
+# would otherwise be swallowed and the run would "succeed" having compared nothing.
+repo_list=$(list_repos) || die "could not list the repositories of $GH_OWNER on GitHub (bad or expired token?)"
+[ -n "$repo_list" ] || die "GitHub returned no repositories for $GH_OWNER; refusing to continue"
+
+total=0 match=0 diff=0 error=0 absent=0 skipped=0
+diffs=() errors=() absents=()
+while IFS= read -r repo; do
+  name=$(jq -r .name <<<"$repo")
+  archived=$(jq -r .archived <<<"$repo")
+  total=$((total + 1))
+  if [ "$archived" = true ] && [ "$ARCHIVED" = 0 ]; then skipped=$((skipped + 1)); continue; fi
+  rc=0; out=$(verify_one "$name") || rc=$?
+  case $rc in
+    0) match=$((match + 1)) ;;
+    3) diff=$((diff + 1)); diffs+=("$name"); printf '%s\n' "$out" ;;
+    4) absent=$((absent + 1)); absents+=("$name") ;;
+    *) error=$((error + 1)); errors+=("$name") ;;
+  esac
+done <<<"$repo_list"
+
+summary="summary: listed=$total match=$match diff=$diff error=$error absent_on_forge=$absent skipped_archived=$skipped"
+printf '%s\n' "$summary"
+[ "$absent" -eq 0 ] || log INFO "absent on the forge: ${absents[*]}" >&2
+[ "$diff" -eq 0 ] || log ERROR "repositories with differing heads: ${diffs[*]}" >&2
+[ "$error" -eq 0 ] || log ERROR "repositories that could not be checked: ${errors[*]}" >&2
+if [ -n "$STATUS_FILE" ]; then
+  tmp=$(mktemp "$STATUS_FILE.XXXXXX") || die "cannot create a temporary file next to $STATUS_FILE"
+  { printf '%s\n' "$summary" >"$tmp" && mv -f "$tmp" "$STATUS_FILE"; } || { rm -f "$tmp"; die "could not write $STATUS_FILE"; }
+fi
+[ "$error" -eq 0 ] || exit 1
+[ "$diff" -eq 0 ] || exit 3

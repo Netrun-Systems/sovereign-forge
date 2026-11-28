@@ -80,7 +80,13 @@ git ls-remote https://github.com/[ORG]/[REPO].git HEAD
 git ls-remote https://[FORGE_HOST]/[ORG]/[REPO].git HEAD
 ```
 
-Run it over the whole list with a small loop and diff the output. Also compare the repository counts from step 0 with the forge's admin page.
+Do it for every repository with `verify-heads.sh`, which is read-only. It compares `git ls-remote` over `refs/heads/*` and `refs/tags/*` on both sides (not just the default branch), and takes the same credentials and the same `--github`, `--forge-url`, `--forge-owner`, `--user` and `--include-archived` options as the mirror script:
+
+```bash
+scripts/verify-heads.sh --github [ORG] --forge-url https://[FORGE_HOST] --status-file [PATH]
+```
+
+It prints one `summary: listed= match= diff= error= absent_on_forge= skipped_archived=` line, plus `DIFF <repo> <ref> github=<sha> forge=<sha>` for each differing ref (12-character SHAs; `-` means the ref is missing on that side). Exit 0 means no diff and no error, 1 any error (an unreadable repository list included), 3 at least one diff. Archived repositories are not compared unless you pass `--include-archived`, and are not counted in `absent_on_forge`: they appear as `skipped_archived`. So a figure that counts them as absent is `absent_on_forge` plus `skipped_archived`. A repository missing on the forge is `absent_on_forge`, which does not change the exit code. `--status-file` writes the same summary line atomically, for a wrapper to read. Also compare the repository counts from step 0 with the forge's admin page.
 
 To bring issues, pull requests, releases and the wiki across, use **New Migration, GitHub** in the forge UI for the repositories that need them. Do that **instead of** the mirror script for those repositories, not after it: the migration creates the repository itself.
 
@@ -114,7 +120,7 @@ Then prove one real workflow on a non-critical repository before porting the res
 Pick a quiet window and announce it. Then:
 
 1. **Freeze** pushes to GitHub (a message in the channel is enough for a small team; on a plan with branch protection, lock the default branches).
-2. **Final sync.** Re-run `mirror-from-github.sh` and re-check the heads. Nothing may land on GitHub after this.
+2. **Final sync.** Re-run `mirror-from-github.sh`, then run `verify-heads.sh` (section 2) and do not go on until it exits 0. Nothing may land on GitHub after this.
 3. **Move each working copy.** Developers run, in each clone:
 
    ```bash
