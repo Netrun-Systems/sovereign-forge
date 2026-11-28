@@ -41,11 +41,21 @@
 # with WORD one of repository_list_unreadable (the GitHub listing failed, including an empty
 # or non-JSON page), no_repositories, or aborted (anything else: a bad or misspelt option, a
 # missing credential, an unexpected failure, a signal after the listing). It never holds a
-# host name, a token or a URL. This covers every exit and the signals HUP, INT, PIPE and TERM
-# (exit 129, 130, 141, 143). It cannot cover SIGKILL, a power cut or a crashed host, which no
-# process can catch: a reader should also check the `at=` time. A signal sent to the script
-# alone is acted on once the curl or git call in progress returns (at most about 120 s, see
-# the time limits below); one sent to the whole process group, as timeout(1) does, at once.
+# host name, a token or a URL. This is measured for every ordinary exit and for exactly four
+# signals: HUP, INT, PIPE and TERM (exit 129, 130, 141, 143). Any other signal, catchable or
+# not, may leave the previous line in place: SIGKILL, a power cut or a crashed host cannot be
+# caught; USR1 (exit 138) and ALRM (exit 142) were seen to leave it; QUIT is ignored. A reader
+# must therefore also check that the line starts with `summary: listed=` and that `at=` is
+# fresh. --status-file is recognised only in its two-word form (--status-file PATH), not as
+# --status-file=PATH.
+# When a signal takes effect (the status file is correct in every case below): bash runs its
+# trap only after the command in progress returns. Sent to the script alone, that is the end
+# of the current repository's check, at most about 60 s (forge lookup) + 120 s (GitHub git)
+# + 120 s (forge git); a 12 s call each measured 34 s after TERM at 2 s. Sent to the whole
+# process group, as timeout(1) does, TERM and HUP act within 0.1 s, but INT does not
+# interrupt a git call: `timeout 120 git` runs git in its own process group, so INT waits for
+# that call, 18 s to 57 s measured and at most 120 s. After a group TERM or HUP during a git
+# call, a timeout/git child can outlive the script until git's own limit ends it.
 # Exit codes: 0 diff=0 and error=0, 1 any error (or the repository list could not be read),
 # 3 no error but at least one diff. absent_on_forge alone does not change the exit code.
 set -Eeuo pipefail
