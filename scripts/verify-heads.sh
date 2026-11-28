@@ -3,8 +3,8 @@
 # forge's copy. Read-only: it lists remotes and reads the forge API, and never pushes,
 # creates or deletes anything.
 #
-# Credentials are read from the environment, never from arguments, and are handed to git
-# through GIT_CONFIG_* so they do not appear in `ps`:
+# Credentials are read from the environment, never from arguments. They reach git through
+# GIT_CONFIG_* and curl through a config read on stdin, so they do not appear in `ps`:
 #   GITHUB_TOKEN   token that can read the repositories (read-only is enough)
 #   FORGE_TOKEN    forge access token (read access is enough)
 #   FORGE_USER     forge username that owns FORGE_TOKEN
@@ -35,12 +35,17 @@
 #   summary: listed=N match=N diff=N error=N absent_on_forge=N skipped_archived=N at=UTC
 # where UTC is the time of the run, like 2026-11-28T10:00:00Z, so a reader can tell a stale
 # file from a fresh one.
-# If the run stops before it has a summary (the repository list could not be read, GitHub
-# returned none, a credential or option was missing), --status-file is still replaced, so a
-# previous run's success line cannot be mistaken for this run's result. It then holds
+# If the run stops before it has a summary, --status-file is still replaced, so a previous
+# run's success line cannot be mistaken for this run's result. It then holds
 #   summary: failed reason=WORD at=UTC
-# with WORD one of repository_list_unreadable, no_repositories or aborted. It never holds a
-# host name, a token or a URL.
+# with WORD one of repository_list_unreadable (the GitHub listing failed, including an empty
+# or non-JSON page), no_repositories, or aborted (anything else: a bad or misspelt option, a
+# missing credential, an unexpected failure, a signal after the listing). It never holds a
+# host name, a token or a URL. This covers every exit and the signals HUP, INT, PIPE and TERM
+# (exit 129, 130, 141, 143). It cannot cover SIGKILL, a power cut or a crashed host, which no
+# process can catch: a reader should also check the `at=` time. A signal sent to the script
+# alone is acted on once the curl or git call in progress returns (at most about 120 s, see
+# the time limits below); one sent to the whole process group, as timeout(1) does, at once.
 # Exit codes: 0 diff=0 and error=0, 1 any error (or the repository list could not be read),
 # 3 no error but at least one diff. absent_on_forge alone does not change the exit code.
 set -Eeuo pipefail
@@ -51,6 +56,35 @@ HERE="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 GH_OWNER="" FORGE_URL="" FORGE_OWNER="" GH_IS_USER=0 ARCHIVED=0 STATUS_FILE=""
 GITHUB_API=${GITHUB_API:-https://api.github.com}
 GITHUB_GIT_BASE=${GITHUB_GIT_BASE:-https://github.com}
+
+# Replace the status file atomically, readable by other users. Used for the summary and for
+# the failure line, so a run that stops early cannot leave the previous run's line in place.
+STATUS_DONE=0 FAIL_REASON=aborted
+now_utc() { date -u +%Y-%m-%dT%H:%M:%SZ; }
+write_status() { # write_status LINE
+  local tmp
+  tmp=$(mktemp "$STATUS_FILE.XXXXXX") || return 1
+  { printf '%s\n' "$1" >"$tmp" && chmod 0644 "$tmp" && mv -f "$tmp" "$STATUS_FILE"; } || { rm -f "$tmp"; return 1; }
+}
+# bash runs the EXIT trap on a fatal signal with $? still holding the last command's status
+# (often 0), so each catchable signal is turned into an explicit exit with the usual 128+N code.
+on_exit() {
+  local rc=$?
+  if [ -n "$STATUS_FILE" ] && [ "$STATUS_DONE" = 0 ] && [ "$rc" -ne 0 ]; then
+    write_status "summary: failed reason=$FAIL_REASON at=$(now_utc)" 2>/dev/null || true
+  fi
+  exit "$rc"
+}
+trap on_exit EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 141' PIPE
+trap 'exit 143' TERM
+# Find --status-file before anything is parsed, so even a misspelt option or a missing value
+# replaces the file.
+for ((i = 1; i < $#; i++)); do
+  if [ "${!i}" = --status-file ]; then j=$((i + 1)); STATUS_FILE=${!j}; fi
+done
 while [ $# -gt 0 ]; do
   case $1 in
     --github) GH_OWNER=$2; shift 2 ;;
@@ -63,42 +97,35 @@ while [ $# -gt 0 ]; do
     *) die "unknown argument: $1" ;;
   esac
 done
-
-# Replace the status file atomically, readable by other users. Used for the summary and for
-# the failure line, so a run that stops early cannot leave the previous run's line in place.
-STATUS_DONE=0 FAIL_REASON=aborted
-now_utc() { date -u +%Y-%m-%dT%H:%M:%SZ; }
-write_status() { # write_status LINE
-  local tmp
-  tmp=$(mktemp "$STATUS_FILE.XXXXXX") || return 1
-  { printf '%s
-' "$1" >"$tmp" && chmod 0644 "$tmp" && mv -f "$tmp" "$STATUS_FILE"; } || { rm -f "$tmp"; return 1; }
-}
-on_exit() {
-  local rc=$?
-  if [ -n "$STATUS_FILE" ] && [ "$STATUS_DONE" = 0 ] && [ "$rc" -ne 0 ]; then
-    write_status "summary: failed reason=$FAIL_REASON at=$(now_utc)" 2>/dev/null || true
-  fi
-  exit "$rc"
-}
-trap on_exit EXIT
 if [ -z "$GH_OWNER" ] || [ -z "$FORGE_URL" ]; then die "--github and --forge-url are required"; fi
 FORGE_OWNER=${FORGE_OWNER:-$GH_OWNER}
 GITHUB_GIT_BASE=${GITHUB_GIT_BASE%/}
 : "${GITHUB_TOKEN:?set GITHUB_TOKEN (read access to the source repositories)}"
 : "${FORGE_TOKEN:?set FORGE_TOKEN (forge access token)}"
 : "${FORGE_USER:?set FORGE_USER (forge username that owns FORGE_TOKEN)}"
-need git curl jq base64 join
+need git curl jq base64 join timeout
 
 b64() { printf '%s' "$1" | base64 | tr -d '\n'; }
 GH_AUTH="AUTHORIZATION: basic $(b64 "x-access-token:$GITHUB_TOKEN")"
 FG_AUTH="AUTHORIZATION: basic $(b64 "$FORGE_USER:$FORGE_TOKEN")"
 
+# Every network call is bounded, so a hung server turns into an error for that repository
+# instead of a run a supervisor has to kill: curl gives up after 15 s to connect and 60 s in
+# total, a git transfer that moves under 1000 bytes/s for 60 s is abandoned, and no single
+# `git ls-remote` runs longer than 120 s.
 # git_as KIND ARGS...: run git with an http.extraheader supplied through the environment.
 git_as() {
   local kind=$1 hdr; shift
   if [ "$kind" = gh ]; then hdr=$GH_AUTH; else hdr=$FG_AUTH; fi
-  GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.extraheader GIT_CONFIG_VALUE_0=$hdr GIT_TERMINAL_PROMPT=0 git "$@"
+  GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.extraheader GIT_CONFIG_VALUE_0=$hdr GIT_TERMINAL_PROMPT=0 \
+    GIT_HTTP_LOW_SPEED_LIMIT=1000 GIT_HTTP_LOW_SPEED_TIME=60 timeout 120 git "$@"
+}
+# curl_h HEADER ARGS...: curl with one request header. The header (which holds a token) goes
+# in on stdin as a curl config line, so it never appears in the argument list or in `ps`.
+curl_h() {
+  local h=$1 q='"' b='\'; shift
+  h=${h//"$b"/"$b$b"}; h=${h//"$q"/"$b$q"}
+  curl -K - --connect-timeout 15 --max-time 60 "$@" <<<"header = \"$h\""
 }
 
 list_repos() { # prints one JSON object per line: name, archived
@@ -106,8 +133,9 @@ list_repos() { # prints one JSON object per line: name, archived
   while :; do
     if [ "$GH_IS_USER" = 1 ]; then url="$GITHUB_API/users/$GH_OWNER/repos?per_page=100&page=$page&type=owner"
     else url="$GITHUB_API/orgs/$GH_OWNER/repos?per_page=100&page=$page&type=all"; fi
-    chunk=$(curl -fsS -H "Authorization: Bearer $GITHUB_TOKEN" -H 'Accept: application/vnd.github+json' "$url") || return 1
-    n=$(jq length <<<"$chunk") || return 1
+    chunk=$(curl_h "Authorization: Bearer $GITHUB_TOKEN" -fsS -H 'Accept: application/vnd.github+json' "$url") || return 1
+    # an empty or non-JSON page (a proxy's HTML, a truncated body) must not end the listing quietly
+    n=$(jq -e 'if type == "array" then length else error("not an array") end' <<<"$chunk" 2>/dev/null) || return 1
     [ "$n" -gt 0 ] || break
     jq -c '.[] | {name, archived}' <<<"$chunk" || return 1
     page=$((page + 1))
@@ -127,7 +155,7 @@ heads() {
 # verify_one NAME: prints DIFF lines on stdout. Return 0 match, 1 error, 3 diff, 4 absent.
 verify_one() {
   local name=$1 code gh fg
-  code=$(curl -sS -o /dev/null -w '%{http_code}' -H "Authorization: token $FORGE_TOKEN" \
+  code=$(curl_h "Authorization: token $FORGE_TOKEN" -sS -o /dev/null -w '%{http_code}' \
     "$FORGE_URL/api/v1/repos/$FORGE_OWNER/$name") || return 1
   case $code in 200) ;; 404) return 4 ;; *) log ERROR "forge lookup of $name returned HTTP $code" >&2; return 1 ;; esac
   gh=$(heads gh "$GITHUB_GIT_BASE/$GH_OWNER/$name.git") || { log ERROR "could not list the refs of $name on GitHub" >&2; return 1; }
