@@ -3,8 +3,8 @@
 #   git clone --mirror  ->  create the repo on the forge if missing  ->  git push --mirror
 # Re-runnable: an existing local mirror is refreshed with `git remote update --prune`.
 #
-# Credentials are read from the environment, never from arguments, and are handed
-# to git through GIT_CONFIG_* so they do not appear in `ps`:
+# Credentials are read from the environment, never from arguments. git gets them through
+# GIT_CONFIG_* and curl through a config read on stdin, so they do not appear in `ps`:
 #   GITHUB_TOKEN   token that can read the repositories (read-only is enough)
 #   FORGE_TOKEN    forge access token with write:repository and write:organization
 #   FORGE_USER     forge username that owns FORGE_TOKEN
@@ -75,13 +75,21 @@ git_as() {
   GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.extraheader GIT_CONFIG_VALUE_0=$hdr GIT_TERMINAL_PROMPT=0 git "$@"
 }
 
+# curl_h HEADER ARGS...: curl with one request header. The header (which holds a token) goes
+# in on stdin as a curl config line, so it never appears in the argument list or in `ps`.
+curl_h() {
+  local h=$1 q='"' b=$'\\'; shift
+  h=${h//"$b"/"$b$b"}; h=${h//"$q"/"$b$q"}
+  curl -K - "$@" <<<"header = \"$h\""
+}
+
 forge_api() { # forge_api METHOD PATH [json-body] -> prints "<body>\n<http code>"
   local method=$1 path=$2 data=${3:-}
   if [ -n "$data" ]; then
-    curl -sS -X "$method" -H "Authorization: token $FORGE_TOKEN" -H 'Content-Type: application/json' \
+    curl_h "Authorization: token $FORGE_TOKEN" -sS -X "$method" -H 'Content-Type: application/json' \
       -d "$data" -w '\n%{http_code}' "$FORGE_URL/api/v1$path"
   else
-    curl -sS -X "$method" -H "Authorization: token $FORGE_TOKEN" -w '\n%{http_code}' "$FORGE_URL/api/v1$path"
+    curl_h "Authorization: token $FORGE_TOKEN" -sS -X "$method" -w '\n%{http_code}' "$FORGE_URL/api/v1$path"
   fi
 }
 
@@ -112,7 +120,7 @@ list_repos() { # prints one JSON object per line: name, private, archived, descr
   while :; do
     if [ "$GH_IS_USER" = 1 ]; then url="$GITHUB_API/users/$GH_OWNER/repos?per_page=100&page=$page&type=owner"
     else url="$GITHUB_API/orgs/$GH_OWNER/repos?per_page=100&page=$page&type=all"; fi
-    chunk=$(curl -fsS -H "Authorization: Bearer $GITHUB_TOKEN" -H 'Accept: application/vnd.github+json' "$url") || return 1
+    chunk=$(curl_h "Authorization: Bearer $GITHUB_TOKEN" -fsS -H 'Accept: application/vnd.github+json' "$url") || return 1
     n=$(jq length <<<"$chunk") || return 1
     [ "$n" -gt 0 ] || break
     jq -c '.[] | {name, private, archived, description: (.description // "")}' <<<"$chunk"
