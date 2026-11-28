@@ -1,0 +1,374 @@
+#!/usr/bin/env bash
+# Test scripts/verify-heads.sh against a throwaway Forgejo (SQLite, the image pinned in
+# compose/docker-compose.forgejo.yml), a stubbed GitHub API and local file origins.
+# Needs docker, git, curl, jq and python3. Nothing here reaches github.com or any real forge.
+#   usage: tests/verify-heads.test.sh        (exit 0 = every assertion passed, 2 = could not run)
+set -Eeuo pipefail
+ROOT="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
+SUT="$ROOT/scripts/verify-heads.sh"
+for c in docker git curl jq python3; do command -v "$c" >/dev/null || { echo "missing $c" >&2; exit 2; }; done
+# Fail fast: every assertion below depends on the script running at all.
+[ -r "$SUT" ] || { echo "FATAL  cannot read $SUT" >&2; exit 2; }
+[ -x "$SUT" ] || { echo "FATAL  $SUT is not executable; MIGRATION.md documents running it directly (git update-index --chmod=+x)" >&2; exit 2; }
+
+IMAGE=$(sed -n 's/^[[:space:]]*image:[[:space:]]*\(codeberg\.org\/forgejo\/forgejo:[^[:space:]]*\).*/\1/p' "$ROOT/compose/docker-compose.forgejo.yml" | head -n1)
+[ -n "$IMAGE" ] || { echo "cannot read the Forgejo image from the compose file" >&2; exit 2; }
+
+T=$(mktemp -d)
+cd "$T"  # a worktree's .git file may hold a path git cannot follow from here
+CT="verify-heads-test-$$"
+STUB_PID=""
+cleanup() {
+  [ -z "$STUB_PID" ] || kill "$STUB_PID" 2>/dev/null || true
+  docker rm -fv "$CT" >/dev/null 2>&1 || true   # -v: the image declares a volume; do not leak one per run
+  rm -rf "$T"
+}
+trap cleanup EXIT
+
+pass=0 fail=0
+ok() { pass=$((pass + 1)); printf 'PASS  %s\n' "$1"; }
+bad() { fail=$((fail + 1)); printf 'FAIL  %s\n' "$1"; }
+expect_eq() { # expect_eq LABEL EXPECTED ACTUAL
+  if [ "$2" = "$3" ]; then ok "$1"; else bad "$1 (expected '$2', got '$3')"; fi
+}
+expect_has() { # expect_has LABEL NEEDLE HAYSTACK
+  if grep -qF -- "$2" <<<"$3"; then ok "$1"; else bad "$1 (missing '$2' in: $3)"; fi
+}
+expect_lacks() { # an empty haystack means the thing under test never produced output: not a pass
+  if [ -z "$3" ]; then bad "$1 (nothing to inspect: empty output)"
+  elif grep -qF -- "$2" <<<"$3"; then bad "$1 (found '$2')"; else ok "$1"; fi
+}
+expect_same_nonempty() { # expect_same_nonempty LABEL A B: equal, and not both empty
+  if [ -z "$2" ]; then bad "$1 (empty: the script printed nothing)"; else expect_eq "$1" "$2" "$3"; fi
+}
+expect_match() { # expect_match LABEL ERE VALUE
+  if grep -qE -- "$2" <<<"$3"; then ok "$1"; else bad "$1 (no match for $2 in: $3)"; fi
+}
+NOAT_RE=' at=[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$'
+strip_at() { sed -E "s/$NOAT_RE//" <<<"$1"; }
+
+# ---- throwaway forge -------------------------------------------------------------------
+ADMIN=vhadmin
+PASS=$(head -c 24 /dev/urandom | base64 | tr -dc 'A-Za-z0-9' | head -c 24)
+docker run -d --name "$CT" -p 127.0.0.1::3000 \
+  -e FORGEJO__security__INSTALL_LOCK=true -e FORGEJO__database__DB_TYPE=sqlite3 \
+  -e FORGEJO__service__DISABLE_REGISTRATION=true "$IMAGE" >/dev/null
+PORT=$(docker port "$CT" 3000/tcp | head -n1 | sed 's/.*://')
+FORGE="http://127.0.0.1:$PORT"
+for _ in $(seq 1 90); do curl -fsS "$FORGE/api/healthz" >/dev/null 2>&1 && break; sleep 1; done
+curl -fsS "$FORGE/api/healthz" >/dev/null || { echo "forge did not start" >&2; exit 2; }
+docker exec -u git "$CT" forgejo admin user create --admin --username "$ADMIN" --password "$PASS" \
+  --email "$ADMIN@example.invalid" --must-change-password=false >/dev/null
+FORGE_TOKEN=$(docker exec -u git "$CT" forgejo admin user generate-access-token --username "$ADMIN" \
+  --token-name vh --scopes all --raw)
+export FORGE_TOKEN FORGE_USER=$ADMIN
+api() { curl -sS -H "Authorization: token $FORGE_TOKEN" -H 'Content-Type: application/json' "$@"; }
+api -X POST "$FORGE/api/v1/orgs" -d '{"username":"acme","visibility":"private"}' >/dev/null
+fgit() { # authenticated git against the forge (setup only)
+  local h; h="AUTHORIZATION: basic $(printf '%s' "$ADMIN:$FORGE_TOKEN" | base64 | tr -d '\n')"
+  GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.extraheader GIT_CONFIG_VALUE_0=$h git "$@"
+}
+
+# ---- GitHub side: local file origins + stub API ----------------------------------------
+GHDIR="$T/gh/acme"; mkdir -p "$GHDIR"
+G="git -c user.name=t -c user.email=t@example.invalid"
+mkorigin() { # mkorigin NAME: bare origin with main (2 commits) and tag v1
+  local n=$1 w="$T/w-$1"
+  git init -q --bare -b main "$GHDIR/$n.git"
+  git init -q -b main "$w"
+  $G -C "$w" commit -q --allow-empty -m one
+  $G -C "$w" commit -q --allow-empty -m two
+  $G -C "$w" tag v1
+  git -C "$w" push -q "$GHDIR/$n.git" main v1
+}
+api -X POST "$FORGE/api/v1/orgs" -d '{"username":"forgeco","visibility":"private"}' >/dev/null
+forge_create() { api -X POST "$FORGE/api/v1/orgs/${2:-acme}/repos" -d "{\"name\":\"$1\",\"private\":true}" >/dev/null; }
+forge_mirror() { forge_create "$1" "${2:-acme}"; fgit -C "$GHDIR/$1.git" push -q --mirror "$FORGE/${2:-acme}/$1.git"; }
+for n in alpha beta gamma delta eps arch zeta; do mkorigin "$n"; done
+for n in alpha beta gamma delta; do forge_mirror "$n"; done   # eps and arch are never put on the forge
+forge_mirror zeta forgeco   # zeta lives under another owner on the forge, for --forge-owner
+# noorigin: on the forge but with no GitHub origin, so reading GitHub's refs fails (an error, not a diff)
+forge_create noorigin
+# alpha: a ref on GitHub whose name only ENDS with refs/heads/..., which ls-remote's tail match returns
+git -C "$GHDIR/alpha.git" update-ref refs/pull/2/refs/heads/odd "$(git -C "$GHDIR/alpha.git" rev-parse main)"
+# beta: forge behind GitHub on main
+fgit -C "$GHDIR/beta.git" push -q -f "$FORGE/acme/beta.git" "main~1:refs/heads/main"
+# gamma: a branch that only the forge has
+fgit -C "$GHDIR/gamma.git" push -q "$FORGE/acme/gamma.git" "main~1:refs/heads/forge-only"
+# delta: a tag that points somewhere else on the forge
+fgit -C "$GHDIR/delta.git" push -q -f "$FORGE/acme/delta.git" "main~1:refs/tags/v1"
+
+GH_TOKEN_OK=stub-ok-token
+cat >"$T/stub.py" <<'PY'
+import http.server, os, sys, time, urllib.parse
+D = sys.argv[1]
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def do_GET(self):
+        mode = open(os.path.join(D, "mode")).read().strip()
+        if self.headers.get("Authorization") != "Bearer " + open(os.path.join(D, "token")).read().strip():
+            self.send_response(401); self.end_headers(); self.wfile.write(b"{}"); return
+        u = urllib.parse.urlparse(self.path)
+        page = int(urllib.parse.parse_qs(u.query)["page"][0])
+        open(os.path.join(D, "lastpath"), "w").write(u.path)
+        # /orgs/NAME/repos and /users/NAME/repos answer from different files
+        f = "users.json" if u.path.startswith("/users/") else "repos.json"
+        if mode == "hang":  # signal tests: tell the test the request is in flight, then stall
+            open(os.path.join(D, "inflight"), "w").write("1"); time.sleep(15)
+        if page == 1: body = open(os.path.join(D, f)).read()
+        elif mode == "page2fail": self.send_response(500); self.end_headers(); return
+        elif mode == "page2empty": body = ""
+        elif mode == "page2junk": body = "<html>bad gateway</html>"
+        else: body = "[]"
+        self.send_response(200); self.send_header("Content-Type", "application/json"); self.end_headers()
+        self.wfile.write(body.encode())
+s = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+open(os.path.join(D, "port"), "w").write(str(s.server_address[1]))
+s.serve_forever()
+PY
+mkdir -p "$T/stub"; printf '%s' "$GH_TOKEN_OK" >"$T/stub/token"; echo ok >"$T/stub/mode"
+python3 "$T/stub.py" "$T/stub" & STUB_PID=$!
+for _ in $(seq 1 50); do [ -s "$T/stub/port" ] && break; sleep 0.1; done
+STUB_PORT=$(cat "$T/stub/port")
+export GITHUB_API="http://127.0.0.1:$STUB_PORT" GITHUB_GIT_BASE="file://$T/gh" GITHUB_TOKEN=$GH_TOKEN_OK
+
+set_list() { # set_list name[:archived] ...
+  local a=() e
+  for e in "$@"; do a+=("$(jq -nc --arg n "${e%%:*}" --argjson r "$([ "${e#*:}" = archived ] && echo true || echo false)" '{name:$n,archived:$r,private:true,description:""}')"); done
+  printf '%s\n' "${a[@]}" | jq -sc . >"$T/stub/repos.json"
+}
+run() { # run ARGS... -> sets OUT (stdout), ERR (stderr), RC
+  RC=0; OUT=$(bash "$SUT" --github acme --forge-url "$FORGE" "$@" 2>"$T/err") || RC=$?; ERR=$(cat "$T/err")
+  if [ "$RC" = 126 ] || [ "$RC" = 127 ]; then  # could not execute: every later result would be meaningless
+    printf 'FATAL  scripts/verify-heads.sh could not be executed (rc %s): %s\n' "$RC" "$ERR" >&2; exit 2
+  fi
+  [ -z "${VH_DEBUG:-}" ] || printf '[run %s rc=%s]\n%s\n%s\n' "$*" "$RC" "$OUT" "$ERR"
+}
+
+forge_state() { # every ref the forge serves, plus a hash of every file in its repository store
+  for n in alpha beta gamma delta; do fgit ls-remote "$FORGE/acme/$n.git"; done
+  docker exec "$CT" sh -c 'find /data/git/repositories -type f | sort | xargs sha256sum'
+  api "$FORGE/api/v1/orgs/acme/repos?limit=50" | jq -S 'map(.name)|sort'
+}
+BEFORE=$(forge_state)
+expect_has "forge state snapshot holds refs and file hashes" "refs/heads/main" "$BEFORE"
+
+SUMMARY_EQUAL="summary: listed=2 match=1 diff=0 error=0 absent_on_forge=0 skipped_archived=1"
+
+# 0. the committed mode lets the documented direct call work
+RC=0; HELP=$("$SUT" --help 2>&1) || RC=$?
+expect_eq "direct call (committed executable bit): --help exits 0" 0 "$RC"
+expect_has "direct call: --help prints the usage" "usage: verify-heads.sh" "$HELP"
+
+# 1. all heads equal; the archived repository is skipped. alpha also has a GitHub ref whose
+#    name merely ENDS with refs/heads/..., which must not be compared.
+set_list alpha arch:archived
+run --status-file "$T/status"
+expect_eq "equal heads: exit 0" 0 "$RC"
+expect_eq "equal heads: summary" "$SUMMARY_EQUAL" "$(strip_at "$OUT")"
+expect_match "summary ends with a UTC time" "$NOAT_RE" "$OUT"
+expect_has "equal heads: there is output to inspect" "summary: listed=2" "$OUT"
+expect_eq "equal heads, tail-matching ref ignored: no DIFF line" 0 "$(grep -c '^DIFF' <<<"$OUT" || true)"
+expect_lacks "ref that only ends with refs/heads/ is not compared" "odd" "$OUT"
+expect_same_nonempty "status file equals the printed summary" "$OUT" "$(cat "$T/status")"
+expect_match "status file holds a summary line" '^summary: listed=2 ' "$(cat "$T/status")"
+expect_eq "status file is mode 644" 644 "$(stat -c %a "$T/status")"
+expect_eq "status file leaves no temp file behind" 1 "$(find "$T" -maxdepth 1 -name 'status*' | wc -l)"
+
+# 1b. --include-archived compares it, and it is absent on the forge
+run --include-archived
+expect_eq "include-archived: exit 0 (absent alone is not a diff)" 0 "$RC"
+expect_has "include-archived: counted as absent" "absent_on_forge=1 skipped_archived=0" "$OUT"
+
+# 2. forge behind GitHub on one branch
+set_list alpha beta
+run
+expect_eq "forge behind: exit 3" 3 "$RC"
+expect_has "forge behind: diff counted" "match=1 diff=1 error=0" "$OUT"
+BSHA=$(git -C "$GHDIR/beta.git" rev-parse main); BOLD=$(git -C "$GHDIR/beta.git" rev-parse main~1)
+expect_has "forge behind: ref and 12-char SHAs" "DIFF beta refs/heads/main github=${BSHA:0:12} forge=${BOLD:0:12}" "$OUT"
+expect_lacks "forge behind: no full SHA printed" "$BSHA" "$OUT"
+
+# 3. branch only on the forge
+set_list gamma
+run
+expect_eq "forge-only branch: exit 3" 3 "$RC"
+expect_has "forge-only branch: shown with - for GitHub" "refs/heads/forge-only github=- forge=" "$OUT"
+
+# 4. moved tag
+set_list delta
+run
+expect_eq "moved tag: exit 3" 3 "$RC"
+expect_has "moved tag: ref named" "DIFF delta refs/tags/v1 github=" "$OUT"
+
+# 5. repository absent on the forge
+set_list alpha eps
+run
+expect_eq "absent repository: exit 0" 0 "$RC"
+expect_has "absent repository: counted" "match=1 diff=0 error=0 absent_on_forge=1" "$OUT"
+expect_has "absent repository: named" "absent on the forge: eps" "$ERR"
+
+# 6. a forge credential the forge refuses is an error
+set_list alpha
+FORGE_TOKEN=wrong run
+expect_eq "refused forge credential: exit 1" 1 "$RC"
+expect_has "refused forge credential: error counted" "error=1" "$OUT"
+
+# 7. bad GitHub token aborts before any comparison, and replaces a previous success line
+set_list alpha
+printf '%s\n' "$SUMMARY_EQUAL at=2000-01-01T00:00:00Z" >"$T/status3"
+GITHUB_TOKEN=wrong run --status-file "$T/status3"
+expect_eq "bad GitHub token: exit 1" 1 "$RC"
+expect_has "bad GitHub token: reason" "could not list the repositories" "$ERR"
+expect_lacks "bad GitHub token: no summary line" "summary:" "$OUT$ERR"
+expect_lacks "bad GitHub token: the previous success line is gone from the status file" "match=1" "$(cat "$T/status3")"
+expect_match "bad GitHub token: status file holds the failure line" '^summary: failed reason=repository_list_unreadable at=[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$' "$(cat "$T/status3")"
+expect_eq "failure status file is mode 644" 644 "$(stat -c %a "$T/status3")"
+expect_lacks "failure line carries no URL, host or token" "://" "$(cat "$T/status3")"
+expect_eq "failure status file is one line" 1 "$(wc -l <"$T/status3")"
+
+# 8. an error on a later page aborts, even though page 1 listed repositories
+set_list alpha; echo page2fail >"$T/stub/mode"
+printf '%s\n' "$SUMMARY_EQUAL at=2000-01-01T00:00:00Z" >"$T/status4"
+run --status-file "$T/status4"
+expect_eq "error on page 2: exit 1" 1 "$RC"
+expect_has "error on page 2: reason" "could not list the repositories" "$ERR"
+expect_lacks "error on page 2: no summary line" "summary:" "$OUT$ERR"
+expect_match "error on page 2: status file holds the failure line" '^summary: failed reason=repository_list_unreadable at=' "$(cat "$T/status4")"
+echo ok >"$T/stub/mode"
+
+# 8a. a later page that answers 200 with an empty body, or with something that is not a JSON array
+for m in page2empty page2junk; do
+  echo "$m" >"$T/stub/mode"
+  printf '%s\n' "$SUMMARY_EQUAL at=2000-01-01T00:00:00Z" >"$T/status7"
+  run --status-file "$T/status7"
+  expect_eq "$m: exit 1" 1 "$RC"
+  expect_lacks "$m: no summary line" "summary:" "$OUT$ERR"
+  expect_match "$m: status file holds the failure line" '^summary: failed reason=repository_list_unreadable at=' "$(cat "$T/status7")"
+done
+echo ok >"$T/stub/mode"
+
+# 8a2. one repository that cannot be read and one that differs: the error wins (exit 1, not 3)
+set_list beta noorigin
+run
+expect_eq "error and diff together: exit 1 (error outranks diff)" 1 "$RC"
+expect_has "error and diff together: both counted" "match=0 diff=1 error=1" "$OUT"
+
+# 8b. GitHub lists no repositories at all
+echo '[]' >"$T/stub/repos.json"
+printf '%s\n' "$SUMMARY_EQUAL at=2000-01-01T00:00:00Z" >"$T/status5"
+run --status-file "$T/status5"
+expect_eq "no repositories: exit 1" 1 "$RC"
+expect_match "no repositories: status file holds the failure line" '^summary: failed reason=no_repositories at=' "$(cat "$T/status5")"
+
+# 8c. a missing credential also replaces the old line
+printf '%s\n' "$SUMMARY_EQUAL at=2000-01-01T00:00:00Z" >"$T/status6"
+set_list alpha
+GITHUB_TOKEN='' run --status-file "$T/status6"
+expect_eq "missing GitHub token: exit 1" 1 "$RC"
+expect_match "missing GitHub token: status file holds the failure line" '^summary: failed reason=aborted at=' "$(cat "$T/status6")"
+
+# 8d. an unknown or misspelt option replaces the file too, wherever --status-file stands
+for argv in "--status-file $T/status8 --bogus" "--bogus --status-file $T/status8" "--status-file $T/status8 --include-archive"; do
+  printf '%s\n' "$SUMMARY_EQUAL at=2000-01-01T00:00:00Z" >"$T/status8"
+  # shellcheck disable=SC2086
+  run $argv
+  expect_eq "unknown option ($argv): exit 1" 1 "$RC"
+  expect_match "unknown option ($argv): status file holds the failure line" '^summary: failed reason=aborted at=' "$(cat "$T/status8")"
+done
+
+# 9. the status file with a diff
+set_list beta
+run --status-file "$T/status2"
+expect_eq "status file written when diff: exit 3" 3 "$RC"
+expect_match "status file on diff holds a summary" '^summary: listed=1 match=0 diff=1 ' "$(cat "$T/status2")"
+expect_same_nonempty "status file equals the printed summary on diff" "$(grep '^summary:' <<<"$OUT")" "$(cat "$T/status2")"
+
+# 9b. --user lists /users/NAME/repos, not /orgs/NAME/repos (the two stub lists differ)
+set_list beta
+jq -nc '[{name:"alpha",archived:false}]' >"$T/stub/users.json"
+run
+expect_has "without --user: the orgs listing is read" "listed=1 match=0 diff=1" "$OUT"
+expect_eq "without --user: stub saw /orgs/" "/orgs/acme/repos" "$(cat "$T/stub/lastpath")"
+run --user
+expect_eq "--user: exit 0 from the users listing" 0 "$RC"
+expect_eq "--user: summary from the users listing" "summary: listed=1 match=1 diff=0 error=0 absent_on_forge=0 skipped_archived=0" "$(strip_at "$OUT")"
+expect_eq "--user: stub saw /users/" "/users/acme/repos" "$(cat "$T/stub/lastpath")"
+
+# 9c. --forge-owner compares against another forge owner (zeta exists only under forgeco)
+set_list zeta
+run
+expect_has "no --forge-owner: zeta is absent under the GitHub owner's name" "absent_on_forge=1" "$OUT"
+run --forge-owner forgeco
+expect_eq "--forge-owner: exit 0" 0 "$RC"
+expect_eq "--forge-owner: zeta matches under the other owner" "summary: listed=1 match=1 diff=0 error=0 absent_on_forge=0 skipped_archived=0" "$(strip_at "$OUT")"
+
+# 9d. credentials stay out of the argument lists of curl and git (PATH shims record argv)
+mkdir -p "$T/shim"
+REALCURL=$(command -v curl); REALGIT=$(command -v git)
+for tool in curl git; do
+  real=$REALCURL; [ "$tool" = git ] && real=$REALGIT
+  printf '#!/bin/sh\nprintf "%%s\n" "$*" >>"%s/argv.log"\nexec %s "$@"\n' "$T/shim" "$real" >"$T/shim/$tool"
+  chmod +x "$T/shim/$tool"
+done
+: >"$T/shim/argv.log"
+set_list alpha beta
+PATH="$T/shim:$PATH" run
+expect_eq "argv shims saw the run (exit 3, beta differs)" 3 "$RC"
+ARGV=$(cat "$T/shim/argv.log")
+expect_has "argv log holds curl and git calls" "ls-remote" "$ARGV"
+expect_has "argv log holds the API calls" "/api/v1/repos/" "$ARGV"
+expect_lacks "GitHub token is not in any argument list" "$GH_TOKEN_OK" "$ARGV"
+expect_lacks "forge token is not in any argument list" "$FORGE_TOKEN" "$ARGV"
+expect_lacks "no authorization header in any argument list" "uthorization" "$ARGV"
+
+# 9e. fatal signals replace a previous success line (a hung GitHub listing; the whole process
+#     group is signalled, the way timeout(1) does it). INT needs SIGINT restored to its default,
+#     which a background job in a script does not have, hence python.
+cat >"$T/sig.py" <<'PY'
+import os, signal, subprocess, sys, time
+name, flag, cmd = sys.argv[1], sys.argv[2], sys.argv[3:]
+p = subprocess.Popen(cmd, start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                     preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))
+for _ in range(300):
+    if os.path.exists(flag): break
+    time.sleep(0.1)
+os.killpg(p.pid, getattr(signal, "SIG" + name))
+print(p.wait(timeout=60))
+PY
+echo hang >"$T/stub/mode"
+for pair in TERM:143 INT:130 HUP:129; do
+  sig=${pair%%:*}; want=${pair##*:}
+  rm -f "$T/stub/inflight"; printf '%s\n' "$SUMMARY_EQUAL at=2000-01-01T00:00:00Z" >"$T/status9"
+  got=$(python3 "$T/sig.py" "$sig" "$T/stub/inflight" bash "$SUT" --github acme --forge-url "$FORGE" --status-file "$T/status9")
+  expect_eq "SIG$sig while listing: exit $want" "$want" "$got"
+  expect_match "SIG$sig: the success line is replaced by the failure line" '^summary: failed reason=[a-z_]+ at=[0-9]{4}-' "$(cat "$T/status9")"
+  expect_eq "SIG$sig: no temp file left next to the status file" 0 "$(find "$T" -maxdepth 1 -name 'status9.*' | wc -l)"
+done
+echo ok >"$T/stub/mode"
+# stdout closed before the script writes (SIGPIPE, exit 141)
+set_list alpha
+printf '%s\n' "$SUMMARY_EQUAL at=2000-01-01T00:00:00Z" >"$T/status10"
+set +e; bash "$SUT" --github acme --forge-url "$FORGE" --status-file "$T/status10" 2>/dev/null | head -c0; PIPE_RC=${PIPESTATUS[0]}; set -e
+expect_eq "closed stdout: exit 141 (SIGPIPE) or 1 (write error)" 1 "$([ "$PIPE_RC" = 141 ] || [ "$PIPE_RC" = 1 ] && echo 1 || echo "$PIPE_RC")"
+expect_match "closed stdout: the status file does not keep the old success line" '^summary: failed reason=aborted at=' "$(cat "$T/status10")"
+
+# 10. read-only: nothing on the forge changed across all of the above
+AFTER=$(forge_state)
+if [ "$BEFORE" = "$AFTER" ]; then ok "forge refs, repository files and repository list byte-identical after every run"
+else bad "forge state changed"; diff <(echo "$BEFORE") <(echo "$AFTER") | head -n 10 || true; fi
+# The byte-identical forge-state comparison above is the real read-only guard. The grep below
+# is only a tripwire for the common forms: it cannot see a verb in a variable (git "$verb"),
+# `curl -X "$method"`, `curl --json`, `-d@file` or a helper wrapper, and is not meant to.
+# The script contains no write verb. Comment lines are dropped first. git with any options
+# before a write subcommand, a bare git, and curl with a body or a non-GET method all count.
+WRITE_GIT='(^|[^[:alnum:]_-])(git|git_as)[[:space:]]+([^|;&#]*[[:space:]])?(push|fetch|clone|remote|update-ref|config|tag|branch|commit|reset|gc|prune|init|add|rm|mv)([[:space:]]|$)'
+WRITE_CURL='curl[^|;&]*(-X[[:space:]]*(POST|PUT|PATCH|DELETE)|--request|[[:space:]]-d[[:space:]]|--data|[[:space:]]-T[[:space:]]|--upload-file|[[:space:]]-F[[:space:]]|--form)'
+# comment lines dropped, backslash continuations joined, then both patterns tried
+write_calls() { grep -vE '^[[:space:]]*#' "$1" | sed -e ':a' -e '/\\$/{N;s/\\\n//;ba' -e '}' | grep -nE -e "$WRITE_GIT" -e "$WRITE_CURL" || true; }
+printf '%s\n' 'git_as fg -C dir push origin x' 'git push' 'git -C d fetch' 'curl -X DELETE u' $'curl -s \\' '  -d x u' >"$T/probe"
+expect_eq "write-call grep recognises 5 write forms (so a silent grep means something)" 5 "$(write_calls "$T/probe" | wc -l)"
+if [ -z "$(write_calls "$SUT")" ]; then ok "script contains no git write verb and no non-GET curl"; else bad "script contains a write call: $(write_calls "$SUT")"; fi
+
+printf '\n%d passed, %d failed\n' "$pass" "$fail"
+[ "$fail" -eq 0 ]

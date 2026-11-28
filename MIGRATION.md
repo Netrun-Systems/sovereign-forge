@@ -80,7 +80,13 @@ git ls-remote https://github.com/[ORG]/[REPO].git HEAD
 git ls-remote https://[FORGE_HOST]/[ORG]/[REPO].git HEAD
 ```
 
-Run it over the whole list with a small loop and diff the output. Also compare the repository counts from step 0 with the forge's admin page.
+Do it for every repository with `verify-heads.sh`, which is read-only. It compares `git ls-remote` over `refs/heads/*` and `refs/tags/*` on both sides (not just the default branch), and takes the same credentials and the same `--github`, `--forge-url`, `--forge-owner`, `--user` and `--include-archived` options as the mirror script:
+
+```bash
+scripts/verify-heads.sh --github [ORG] --forge-url https://[FORGE_HOST] --status-file [PATH]
+```
+
+It prints one `summary: listed= match= diff= error= absent_on_forge= skipped_archived= at=` line (`at` is the UTC time of the run), plus `DIFF <repo> <ref> github=<sha> forge=<sha>` for each differing ref (12-character SHAs; `-` means the ref is missing on that side). Exit 0 means no diff and no error, 1 any error (an unreadable repository list included), 3 at least one diff. Archived repositories are not compared unless you pass `--include-archived`, and are not counted in `absent_on_forge`: they appear as `skipped_archived`. So a figure that counts them as absent is `absent_on_forge` plus `skipped_archived`. A repository missing on the forge is `absent_on_forge`, which does not change the exit code. `--status-file` writes the same line atomically (mode 0644), for a wrapper to read. If the run stops before it has a summary, the file is still replaced, with `summary: failed reason=repository_list_unreadable|no_repositories|aborted at=<UTC>`, so a previous run's success line cannot be mistaken for this run's result. That is measured for every ordinary exit (an unreadable or empty repository list, an empty or non-JSON page, a missing credential, a misspelt option) and for exactly four signals: HUP, INT, PIPE and TERM (exit 129, 130, 141, 143). Any other signal, catchable or not, may leave the previous line in place: SIGKILL, a power cut or a crashed host cannot be caught, USR1 (exit 138) and ALRM (exit 142) were seen to leave it, and QUIT is ignored. So a wrapper must also treat any line that does not start with `summary: listed=`, or whose `at=` is older than it expects, as a failure. `--status-file` is recognised only as two words (`--status-file PATH`), not as `--status-file=PATH`. A signal takes effect when the check in progress returns: sent to the script alone, after the current repository, at most about 60 s + 120 s + 120 s (forge lookup, GitHub git, forge git); sent to the whole process group, as `timeout` does, TERM and HUP act within a fraction of a second, but INT waits for a running git call (measured 18 s to 57 s, at most 120 s), because `git` runs in its own process group. After a group TERM or HUP during a git call, a `timeout`/`git` child can outlive the script until git's own limit ends it. Every network call is time-limited (curl 15 s to connect and 60 s in total, `git ls-remote` 120 s), so a hung forge makes that repository an `error` instead of stalling the run. Also compare the repository counts from step 0 with the forge's admin page.
 
 To bring issues, pull requests, releases and the wiki across, use **New Migration, GitHub** in the forge UI for the repositories that need them. Do that **instead of** the mirror script for those repositories, not after it: the migration creates the repository itself.
 
@@ -114,7 +120,7 @@ Then prove one real workflow on a non-critical repository before porting the res
 Pick a quiet window and announce it. Then:
 
 1. **Freeze** pushes to GitHub (a message in the channel is enough for a small team; on a plan with branch protection, lock the default branches).
-2. **Final sync.** Re-run `mirror-from-github.sh` and re-check the heads. Nothing may land on GitHub after this.
+2. **Final sync.** Re-run `mirror-from-github.sh`, then run `verify-heads.sh` (section 2). Do not go on until it exits 0 **and** you have read the summary line: `absent_on_forge` and `skipped_archived` do not change the exit code, so each repository counted there must be one you meant to leave out (not yet mirrored, or archived on purpose), and `error` and `diff` must be 0. Nothing may land on GitHub after this.
 3. **Move each working copy.** Developers run, in each clone:
 
    ```bash
