@@ -123,7 +123,7 @@ git_as() {
 # curl_h HEADER ARGS...: curl with one request header. The header (which holds a token) goes
 # in on stdin as a curl config line, so it never appears in the argument list or in `ps`.
 curl_h() {
-  local h=$1 q='"' b='\'; shift
+  local h=$1 q='"' b=$'\\'; shift
   h=${h//"$b"/"$b$b"}; h=${h//"$q"/"$b$q"}
   curl -K - --connect-timeout 15 --max-time 60 "$@" <<<"header = \"$h\""
 }
