@@ -135,7 +135,8 @@ mkdir -p "$T/stub"; printf '%s' "$GH_TOKEN_OK" >"$T/stub/token"
 python3 "$T/stub.py" "$T/stub" & PIDS+=($!)
 python3 "$T/forgestub.py" "$T/stub" & PIDS+=($!)
 for _ in $(seq 1 50); do [ -s "$T/stub/port" ] && [ -s "$T/stub/fport" ] && break; sleep 0.1; done
-export GITHUB_API="http://127.0.0.1:$(cat "$T/stub/port")" GITHUB_TOKEN=$GH_TOKEN_OK
+STUB_PORT=$(cat "$T/stub/port")
+export GITHUB_API="http://127.0.0.1:$STUB_PORT" GITHUB_TOKEN=$GH_TOKEN_OK
 
 set_list() { # set_list name ...
   local a=() e
