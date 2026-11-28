@@ -238,7 +238,7 @@ expect_match "no repositories: status file holds the failure line" '^summary: fa
 # 8c. a missing credential also replaces the old line
 printf '%s\n' "$SUMMARY_EQUAL at=2000-01-01T00:00:00Z" >"$T/status6"
 set_list alpha
-GITHUB_TOKEN= run --status-file "$T/status6"
+GITHUB_TOKEN='' run --status-file "$T/status6"
 expect_eq "missing GitHub token: exit 1" 1 "$RC"
 expect_match "missing GitHub token: status file holds the failure line" '^summary: failed reason=aborted at=' "$(cat "$T/status6")"
 
@@ -278,7 +278,7 @@ WRITE_GIT='(^|[^[:alnum:]_-])(git|git_as)[[:space:]]+([^|;&#]*[[:space:]])?(push
 WRITE_CURL='curl[^|;&]*(-X[[:space:]]*(POST|PUT|PATCH|DELETE)|--request|[[:space:]]-d[[:space:]]|--data|[[:space:]]-T[[:space:]]|--upload-file|[[:space:]]-F[[:space:]]|--form)'
 # comment lines dropped, backslash continuations joined, then both patterns tried
 write_calls() { grep -vE '^[[:space:]]*#' "$1" | sed -e ':a' -e '/\\$/{N;s/\\\n//;ba' -e '}' | grep -nE -e "$WRITE_GIT" -e "$WRITE_CURL" || true; }
-printf '%s\n' 'git_as fg -C dir push origin x' 'git push' 'git -C d fetch' 'curl -X DELETE u' 'curl -s \' '  -d x u' >"$T/probe"
+printf '%s\n' 'git_as fg -C dir push origin x' 'git push' 'git -C d fetch' 'curl -X DELETE u' $'curl -s \\' '  -d x u' >"$T/probe"
 expect_eq "write-call grep recognises 5 write forms (so a silent grep means something)" 5 "$(write_calls "$T/probe" | wc -l)"
 if [ -z "$(write_calls "$SUT")" ]; then ok "script contains no git write verb and no non-GET curl"; else bad "script contains a write call: $(write_calls "$SUT")"; fi
 
