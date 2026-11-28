@@ -2,11 +2,14 @@
 # Test scripts/verify-heads.sh against a throwaway Forgejo (SQLite, the image pinned in
 # compose/docker-compose.forgejo.yml), a stubbed GitHub API and local file origins.
 # Needs docker, git, curl, jq and python3. Nothing here reaches github.com or any real forge.
-#   usage: tests/verify-heads.test.sh        (exit 0 = every assertion passed)
+#   usage: tests/verify-heads.test.sh        (exit 0 = every assertion passed, 2 = could not run)
 set -Eeuo pipefail
 ROOT="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
 SUT="$ROOT/scripts/verify-heads.sh"
 for c in docker git curl jq python3; do command -v "$c" >/dev/null || { echo "missing $c" >&2; exit 2; }; done
+# Fail fast: every assertion below depends on the script running at all.
+[ -r "$SUT" ] || { echo "FATAL  cannot read $SUT" >&2; exit 2; }
+[ -x "$SUT" ] || { echo "FATAL  $SUT is not executable; MIGRATION.md documents running it directly (git update-index --chmod=+x)" >&2; exit 2; }
 
 IMAGE=$(sed -n 's/^[[:space:]]*image:[[:space:]]*\(codeberg\.org\/forgejo\/forgejo:[^[:space:]]*\).*/\1/p' "$ROOT/compose/docker-compose.forgejo.yml" | head -n1)
 [ -n "$IMAGE" ] || { echo "cannot read the Forgejo image from the compose file" >&2; exit 2; }
@@ -31,9 +34,15 @@ expect_eq() { # expect_eq LABEL EXPECTED ACTUAL
 expect_has() { # expect_has LABEL NEEDLE HAYSTACK
   if grep -qF -- "$2" <<<"$3"; then ok "$1"; else bad "$1 (missing '$2' in: $3)"; fi
 }
-expect_lacks() {
-  if grep -qF -- "$2" <<<"$3"; then bad "$1 (found '$2')"; else ok "$1"; fi
+expect_lacks() { # an empty haystack means the thing under test never produced output: not a pass
+  if [ -z "$3" ]; then bad "$1 (nothing to inspect: empty output)"
+  elif grep -qF -- "$2" <<<"$3"; then bad "$1 (found '$2')"; else ok "$1"; fi
 }
+expect_match() { # expect_match LABEL ERE VALUE
+  if grep -qE -- "$2" <<<"$3"; then ok "$1"; else bad "$1 (no match for $2 in: $3)"; fi
+}
+NOAT_RE=' at=[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$'
+strip_at() { sed -E "s/$NOAT_RE//" <<<"$1"; }
 
 # ---- throwaway forge -------------------------------------------------------------------
 ADMIN=vhadmin
@@ -69,10 +78,14 @@ mkorigin() { # mkorigin NAME: bare origin with main (2 commits) and tag v1
   $G -C "$w" tag v1
   git -C "$w" push -q "$GHDIR/$n.git" main v1
 }
-forge_create() { api -X POST "$FORGE/api/v1/orgs/acme/repos" -d "{\"name\":\"$1\",\"private\":true}" >/dev/null; }
-forge_mirror() { forge_create "$1"; fgit -C "$GHDIR/$1.git" push -q --mirror "$FORGE/acme/$1.git"; }
-for n in alpha beta gamma delta eps arch; do mkorigin "$n"; done
+api -X POST "$FORGE/api/v1/orgs" -d '{"username":"forgeco","visibility":"private"}' >/dev/null
+forge_create() { api -X POST "$FORGE/api/v1/orgs/${2:-acme}/repos" -d "{\"name\":\"$1\",\"private\":true}" >/dev/null; }
+forge_mirror() { forge_create "$1" "${2:-acme}"; fgit -C "$GHDIR/$1.git" push -q --mirror "$FORGE/${2:-acme}/$1.git"; }
+for n in alpha beta gamma delta eps arch zeta; do mkorigin "$n"; done
 for n in alpha beta gamma delta; do forge_mirror "$n"; done   # eps and arch are never put on the forge
+forge_mirror zeta forgeco   # zeta lives under another owner on the forge, for --forge-owner
+# alpha: a ref on GitHub whose name only ENDS with refs/heads/..., which ls-remote's tail match returns
+git -C "$GHDIR/alpha.git" update-ref refs/pull/2/refs/heads/odd "$(git -C "$GHDIR/alpha.git" rev-parse main)"
 # beta: forge behind GitHub on main
 fgit -C "$GHDIR/beta.git" push -q -f "$FORGE/acme/beta.git" "main~1:refs/heads/main"
 # gamma: a branch that only the forge has
@@ -90,8 +103,12 @@ class H(http.server.BaseHTTPRequestHandler):
         mode = open(os.path.join(D, "mode")).read().strip()
         if self.headers.get("Authorization") != "Bearer " + open(os.path.join(D, "token")).read().strip():
             self.send_response(401); self.end_headers(); self.wfile.write(b"{}"); return
-        page = int(urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)["page"][0])
-        if page == 1: body = open(os.path.join(D, "repos.json")).read()
+        u = urllib.parse.urlparse(self.path)
+        page = int(urllib.parse.parse_qs(u.query)["page"][0])
+        open(os.path.join(D, "lastpath"), "w").write(u.path)
+        # /orgs/NAME/repos and /users/NAME/repos answer from different files
+        f = "users.json" if u.path.startswith("/users/") else "repos.json"
+        if page == 1: body = open(os.path.join(D, f)).read()
         elif mode == "page2fail": self.send_response(500); self.end_headers(); return
         else: body = "[]"
         self.send_response(200); self.send_header("Content-Type", "application/json"); self.end_headers()
@@ -112,7 +129,11 @@ set_list() { # set_list name[:archived] ...
   printf '%s\n' "${a[@]}" | jq -sc . >"$T/stub/repos.json"
 }
 run() { # run ARGS... -> sets OUT (stdout), ERR (stderr), RC
-  RC=0; OUT=$("$SUT" --github acme --forge-url "$FORGE" "$@" 2>"$T/err") || RC=$?; ERR=$(cat "$T/err")
+  RC=0; OUT=$(bash "$SUT" --github acme --forge-url "$FORGE" "$@" 2>"$T/err") || RC=$?; ERR=$(cat "$T/err")
+  if [ "$RC" = 126 ] || [ "$RC" = 127 ]; then  # could not execute: every later result would be meaningless
+    printf 'FATAL  scripts/verify-heads.sh could not be executed (rc %s): %s
+' "$RC" "$ERR" >&2; exit 2
+  fi
   [ -z "${VH_DEBUG:-}" ] || printf '[run %s rc=%s]\n%s\n%s\n' "$*" "$RC" "$OUT" "$ERR"
 }
 
@@ -122,13 +143,27 @@ forge_state() { # every ref the forge serves, plus a hash of every file in its r
   api "$FORGE/api/v1/orgs/acme/repos?limit=50" | jq -S 'map(.name)|sort'
 }
 BEFORE=$(forge_state)
+expect_has "forge state snapshot holds refs and file hashes" "refs/heads/main" "$BEFORE"
 
-# 1. all heads equal; the archived repository is skipped
+SUMMARY_EQUAL="summary: listed=2 match=1 diff=0 error=0 absent_on_forge=0 skipped_archived=1"
+
+# 0. the committed mode lets the documented direct call work
+RC=0; HELP=$("$SUT" --help 2>&1) || RC=$?
+expect_eq "direct call (committed executable bit): --help exits 0" 0 "$RC"
+expect_has "direct call: --help prints the usage" "usage: verify-heads.sh" "$HELP"
+
+# 1. all heads equal; the archived repository is skipped. alpha also has a GitHub ref whose
+#    name merely ENDS with refs/heads/..., which must not be compared.
 set_list alpha arch:archived
 run --status-file "$T/status"
 expect_eq "equal heads: exit 0" 0 "$RC"
-expect_eq "equal heads: summary" "summary: listed=2 match=1 diff=0 error=0 absent_on_forge=0 skipped_archived=1" "$OUT"
-expect_eq "status file equals the printed summary" "$OUT" "$(cat "$T/status")"
+expect_eq "equal heads: summary" "$SUMMARY_EQUAL" "$(strip_at "$OUT")"
+expect_match "summary ends with a UTC time" "$NOAT_RE" "$OUT"
+expect_eq "equal heads, tail-matching ref ignored: no DIFF line" 0 "$(grep -c '^DIFF' <<<"$OUT" || true)"
+expect_lacks "ref that only ends with refs/heads/ is not compared" "odd" "$OUT"
+expect_eq "status file equals the printed summary (non-empty)" "$OUT" "$(cat "$T/status")"
+expect_match "status file holds a summary line" '^summary: listed=2 ' "$(cat "$T/status")"
+expect_eq "status file is mode 644" 644 "$(stat -c %a "$T/status")"
 expect_eq "status file leaves no temp file behind" 1 "$(find "$T" -maxdepth 1 -name 'status*' | wc -l)"
 
 # 1b. --include-archived compares it, and it is absent on the forge
@@ -170,31 +205,82 @@ FORGE_TOKEN=wrong run
 expect_eq "refused forge credential: exit 1" 1 "$RC"
 expect_has "refused forge credential: error counted" "error=1" "$OUT"
 
-# 7. bad GitHub token aborts before any comparison
-GITHUB_TOKEN=wrong run
+# 7. bad GitHub token aborts before any comparison, and replaces a previous success line
+set_list alpha
+printf '%s\n' "$SUMMARY_EQUAL at=2000-01-01T00:00:00Z" >"$T/status3"
+GITHUB_TOKEN=wrong run --status-file "$T/status3"
 expect_eq "bad GitHub token: exit 1" 1 "$RC"
-expect_lacks "bad GitHub token: no summary" "summary:" "$OUT"
 expect_has "bad GitHub token: reason" "could not list the repositories" "$ERR"
+expect_lacks "bad GitHub token: no summary line" "summary:" "$OUT$ERR"
+expect_lacks "bad GitHub token: the previous success line is gone from the status file" "match=1" "$(cat "$T/status3")"
+expect_match "bad GitHub token: status file holds the failure line" '^summary: failed reason=repository_list_unreadable at=[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$' "$(cat "$T/status3")"
+expect_eq "failure status file is mode 644" 644 "$(stat -c %a "$T/status3")"
+expect_lacks "failure line carries no URL, host or token" "://" "$(cat "$T/status3")"
+expect_eq "failure status file is one line" 1 "$(wc -l <"$T/status3")"
 
 # 8. an error on a later page aborts, even though page 1 listed repositories
 set_list alpha; echo page2fail >"$T/stub/mode"
-run
+printf '%s\n' "$SUMMARY_EQUAL at=2000-01-01T00:00:00Z" >"$T/status4"
+run --status-file "$T/status4"
 expect_eq "error on page 2: exit 1" 1 "$RC"
-expect_lacks "error on page 2: no summary" "summary:" "$OUT"
+expect_has "error on page 2: reason" "could not list the repositories" "$ERR"
+expect_lacks "error on page 2: no summary line" "summary:" "$OUT$ERR"
+expect_match "error on page 2: status file holds the failure line" '^summary: failed reason=repository_list_unreadable at=' "$(cat "$T/status4")"
 echo ok >"$T/stub/mode"
 
-# 9. a user owner and the status file with a diff
+# 8b. GitHub lists no repositories at all
+echo '[]' >"$T/stub/repos.json"
+printf '%s\n' "$SUMMARY_EQUAL at=2000-01-01T00:00:00Z" >"$T/status5"
+run --status-file "$T/status5"
+expect_eq "no repositories: exit 1" 1 "$RC"
+expect_match "no repositories: status file holds the failure line" '^summary: failed reason=no_repositories at=' "$(cat "$T/status5")"
+
+# 8c. a missing credential also replaces the old line
+printf '%s\n' "$SUMMARY_EQUAL at=2000-01-01T00:00:00Z" >"$T/status6"
+set_list alpha
+GITHUB_TOKEN= run --status-file "$T/status6"
+expect_eq "missing GitHub token: exit 1" 1 "$RC"
+expect_match "missing GitHub token: status file holds the failure line" '^summary: failed reason=aborted at=' "$(cat "$T/status6")"
+
+# 9. the status file with a diff
 set_list beta
 run --status-file "$T/status2"
 expect_eq "status file written when diff: exit 3" 3 "$RC"
+expect_match "status file on diff holds a summary" '^summary: listed=1 match=0 diff=1 ' "$(cat "$T/status2")"
 expect_eq "status file equals the printed summary on diff" "$(grep '^summary:' <<<"$OUT")" "$(cat "$T/status2")"
+
+# 9b. --user lists /users/NAME/repos, not /orgs/NAME/repos (the two stub lists differ)
+set_list beta
+jq -nc '[{name:"alpha",archived:false}]' >"$T/stub/users.json"
+run
+expect_has "without --user: the orgs listing is read" "listed=1 match=0 diff=1" "$OUT"
+expect_eq "without --user: stub saw /orgs/" "/orgs/acme/repos" "$(cat "$T/stub/lastpath")"
+run --user
+expect_eq "--user: exit 0 from the users listing" 0 "$RC"
+expect_eq "--user: summary from the users listing" "summary: listed=1 match=1 diff=0 error=0 absent_on_forge=0 skipped_archived=0" "$(strip_at "$OUT")"
+expect_eq "--user: stub saw /users/" "/users/acme/repos" "$(cat "$T/stub/lastpath")"
+
+# 9c. --forge-owner compares against another forge owner (zeta exists only under forgeco)
+set_list zeta
+run
+expect_has "no --forge-owner: zeta is absent under the GitHub owner's name" "absent_on_forge=1" "$OUT"
+run --forge-owner forgeco
+expect_eq "--forge-owner: exit 0" 0 "$RC"
+expect_eq "--forge-owner: zeta matches under the other owner" "summary: listed=1 match=1 diff=0 error=0 absent_on_forge=0 skipped_archived=0" "$(strip_at "$OUT")"
 
 # 10. read-only: nothing on the forge changed across all of the above
 AFTER=$(forge_state)
 if [ "$BEFORE" = "$AFTER" ]; then ok "forge refs, repository files and repository list byte-identical after every run"
 else bad "forge state changed"; diff <(echo "$BEFORE") <(echo "$AFTER") | head -n 10 || true; fi
-# the script contains no write verb
-if grep -nE 'git_as [a-z]+ +(push|fetch|clone|remote|update-ref)|-X +(POST|PUT|PATCH|DELETE)' "$SUT" >/dev/null; then bad "script contains a write call"; else ok "script contains no push/clone/POST/PUT/PATCH/DELETE"; fi
+# The script contains no write verb. Comment lines are dropped first. git with any options
+# before a write subcommand, a bare git, and curl with a body or a non-GET method all count.
+WRITE_GIT='(^|[^[:alnum:]_-])(git|git_as)[[:space:]]+([^|;&#]*[[:space:]])?(push|fetch|clone|remote|update-ref|config|tag|branch|commit|reset|gc|prune|init|add|rm|mv)([[:space:]]|$)'
+WRITE_CURL='curl[^|;&]*(-X[[:space:]]*(POST|PUT|PATCH|DELETE)|--request|[[:space:]]-d[[:space:]]|--data|[[:space:]]-T[[:space:]]|--upload-file|[[:space:]]-F[[:space:]]|--form)'
+# comment lines dropped, backslash continuations joined, then both patterns tried
+write_calls() { grep -vE '^[[:space:]]*#' "$1" | sed -e ':a' -e '/\\$/{N;s/\\\n//;ba' -e '}' | grep -nE -e "$WRITE_GIT" -e "$WRITE_CURL" || true; }
+printf '%s\n' 'git_as fg -C dir push origin x' 'git push' 'git -C d fetch' 'curl -X DELETE u' 'curl -s \' '  -d x u' >"$T/probe"
+expect_eq "write-call grep recognises 5 write forms (so a silent grep means something)" 5 "$(write_calls "$T/probe" | wc -l)"
+if [ -z "$(write_calls "$SUT")" ]; then ok "script contains no git write verb and no non-GET curl"; else bad "script contains a write call: $(write_calls "$SUT")"; fi
 
 printf '\n%d passed, %d failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]

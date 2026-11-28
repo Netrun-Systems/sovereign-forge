@@ -17,7 +17,8 @@
 #   --github ORG        GitHub organisation (or user, with --user) to read
 #   --forge-owner NAME  forge organisation/user to compare against (default: same as --github)
 #   --include-archived  also compare archived repositories
-#   --status-file PATH  write the summary line to PATH (atomically: temp file, then rename)
+#   --status-file PATH  write the final line to PATH (atomically: temp file, then rename;
+#                       mode 0644 so a reader under another user can open it)
 #
 # For each repository, `git ls-remote` on both sides over refs/heads/* and refs/tags/*
 # (HEAD, refs/pull/* and peeled ^{} entries are ignored). Each repository is one of:
@@ -31,7 +32,15 @@
 # repositories as absent equals absent_on_forge + skipped_archived of a default run.)
 #
 # One summary line is printed on stdout, and written to --status-file if given:
-#   summary: listed=N match=N diff=N error=N absent_on_forge=N skipped_archived=N
+#   summary: listed=N match=N diff=N error=N absent_on_forge=N skipped_archived=N at=UTC
+# where UTC is the time of the run, like 2026-11-28T10:00:00Z, so a reader can tell a stale
+# file from a fresh one.
+# If the run stops before it has a summary (the repository list could not be read, GitHub
+# returned none, a credential or option was missing), --status-file is still replaced, so a
+# previous run's success line cannot be mistaken for this run's result. It then holds
+#   summary: failed reason=WORD at=UTC
+# with WORD one of repository_list_unreadable, no_repositories or aborted. It never holds a
+# host name, a token or a URL.
 # Exit codes: 0 diff=0 and error=0, 1 any error (or the repository list could not be read),
 # 3 no error but at least one diff. absent_on_forge alone does not change the exit code.
 set -Eeuo pipefail
@@ -50,10 +59,29 @@ while [ $# -gt 0 ]; do
     --user) GH_IS_USER=1; shift ;;
     --include-archived) ARCHIVED=1; shift ;;
     --status-file) STATUS_FILE=$2; shift 2 ;;
-    -h|--help) sed -n '2,36p' "$0"; exit 0 ;;
+    -h|--help) awk 'NR > 1 { if (/^#/) print; else exit }' "$0"; exit 0 ;;
     *) die "unknown argument: $1" ;;
   esac
 done
+
+# Replace the status file atomically, readable by other users. Used for the summary and for
+# the failure line, so a run that stops early cannot leave the previous run's line in place.
+STATUS_DONE=0 FAIL_REASON=aborted
+now_utc() { date -u +%Y-%m-%dT%H:%M:%SZ; }
+write_status() { # write_status LINE
+  local tmp
+  tmp=$(mktemp "$STATUS_FILE.XXXXXX") || return 1
+  { printf '%s
+' "$1" >"$tmp" && chmod 0644 "$tmp" && mv -f "$tmp" "$STATUS_FILE"; } || { rm -f "$tmp"; return 1; }
+}
+on_exit() {
+  local rc=$?
+  if [ -n "$STATUS_FILE" ] && [ "$STATUS_DONE" = 0 ] && [ "$rc" -ne 0 ]; then
+    write_status "summary: failed reason=$FAIL_REASON at=$(now_utc)" 2>/dev/null || true
+  fi
+  exit "$rc"
+}
+trap on_exit EXIT
 if [ -z "$GH_OWNER" ] || [ -z "$FORGE_URL" ]; then die "--github and --forge-url are required"; fi
 FORGE_OWNER=${FORGE_OWNER:-$GH_OWNER}
 GITHUB_GIT_BASE=${GITHUB_GIT_BASE%/}
@@ -87,11 +115,13 @@ list_repos() { # prints one JSON object per line: name, archived
 }
 
 # heads KIND URL: print "<ref> <sha>" lines for branches and tags, sorted. --refs drops HEAD
-# and peeled entries; refs/pull/* is never requested.
+# and peeled entries; refs/pull/* is never requested. ls-remote patterns match the END of a
+# ref name, so a ref like refs/pull/2/refs/heads/odd would also come back: keep only names
+# that START with refs/heads/ or refs/tags/.
 heads() {
   local out
   out=$(git_as "$1" ls-remote --refs "$2" 'refs/heads/*' 'refs/tags/*') || return 1
-  awk 'NF == 2 { print $2, $1 }' <<<"$out" | LC_ALL=C sort
+  awk 'NF == 2 && $2 ~ /^refs\/(heads|tags)\// { print $2, $1 }' <<<"$out" | LC_ALL=C sort
 }
 
 # verify_one NAME: prints DIFF lines on stdout. Return 0 match, 1 error, 3 diff, 4 absent.
@@ -111,9 +141,12 @@ verify_one() {
 
 # Read the whole repository list before doing anything: a failure inside `< <(list_repos)`
 # would otherwise be swallowed and the run would "succeed" having compared nothing.
+FAIL_REASON=repository_list_unreadable
 repo_list=$(list_repos) || die "could not list the repositories of $GH_OWNER on GitHub (bad or expired token?)"
+FAIL_REASON=no_repositories
 [ -n "$repo_list" ] || die "GitHub returned no repositories for $GH_OWNER; refusing to continue"
 
+FAIL_REASON=aborted
 total=0 match=0 diff=0 error=0 absent=0 skipped=0
 diffs=() errors=() absents=()
 while IFS= read -r repo; do
@@ -130,14 +163,14 @@ while IFS= read -r repo; do
   esac
 done <<<"$repo_list"
 
-summary="summary: listed=$total match=$match diff=$diff error=$error absent_on_forge=$absent skipped_archived=$skipped"
+summary="summary: listed=$total match=$match diff=$diff error=$error absent_on_forge=$absent skipped_archived=$skipped at=$(now_utc)"
 printf '%s\n' "$summary"
 [ "$absent" -eq 0 ] || log INFO "absent on the forge: ${absents[*]}" >&2
 [ "$diff" -eq 0 ] || log ERROR "repositories with differing heads: ${diffs[*]}" >&2
 [ "$error" -eq 0 ] || log ERROR "repositories that could not be checked: ${errors[*]}" >&2
 if [ -n "$STATUS_FILE" ]; then
-  tmp=$(mktemp "$STATUS_FILE.XXXXXX") || die "cannot create a temporary file next to $STATUS_FILE"
-  { printf '%s\n' "$summary" >"$tmp" && mv -f "$tmp" "$STATUS_FILE"; } || { rm -f "$tmp"; die "could not write $STATUS_FILE"; }
+  write_status "$summary" || die "could not write $STATUS_FILE"
 fi
+STATUS_DONE=1
 [ "$error" -eq 0 ] || exit 1
 [ "$diff" -eq 0 ] || exit 3
