@@ -1,11 +1,12 @@
 # TODO
 
-Open work on the kit, as of 2026-11-28. Work that is finished and verified is recorded in the README's [Verification status](README.md#verification-status), not here. Nothing in this file is a secret, and it names no host, repository or person.
+Open work on the kit, as of 2026-11-29. Work that is finished and verified is recorded in the README's [Verification status](README.md#verification-status), not here. Nothing in this file is a secret, and it names no host, repository or person.
 
 ## Verify on the next real run
 
-- [ ] `verify-heads.sh` unattended. It runs after our nightly mirror from 2026-11-29. Read its status file after the first run, record match, diff and error in the README, and replace "Not yet run unattended" there.
-- [ ] `mirror-from-github.sh` with the token header on stdin (main `cfa0c3a`). So far it has only run as `--only-existing --dry-run` on a real host. Record the first real mirror run, including whether the repository refused on 2026-11-28 now mirrors.
+The first nightly run of `verify-heads.sh` and of the real mirror with the token header on stdin (main `cfa0c3a`) happened on 2026-11-29 and passed; it is recorded under [Checked, 2026-11-29](README.md#checked-2026-11-29). What that run did not show:
+
+- [ ] The process list of a live mirror run. The 2026-11-29 run was checked only afterwards, from its journal, logs and status files (no token material in any of them). Sample the process table while a real run is in flight, and record how many `curl` command lines were seen and that none held a token or an `Authorization` header.
 
 ## Known defects
 
