@@ -262,6 +262,35 @@ expect_eq "two pages: exit 0" 0 "$RC"
 expect_has "two pages: both repositories listed" "summary: listed=2 mirrored=0 skipped_archived=0 not_on_forge=0 refused=0 failed=0 dry_run=1" "$OUT"
 expect_has "two pages: the page-2 repository is handled" "dry-run: would mirror acme/beta -> acme/beta" "$OUT"
 
+# 5b. an unreachable forge (closed local port) is exit 1 with a clear line, not curl's code (7)
+DEADPORT=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+DEAD="http://127.0.0.1:$DEADPORT"
+set_list alpha
+forge_down_case() { # forge_down_case LABEL ARGS... : sets SEG
+  local label=$1 mark; shift
+  mark=$(wc -l <"$T/shim/argv.log")
+  run "$label" --forge-url "$DEAD" "$@"
+  SEG=$(argv_since "$mark")
+  expect_eq "$label: exit 1" 1 "$RC"
+  expect_has "$label: the message names the forge as unreachable" "unreachable" "$OUT"
+  expect_lacks "$label: nothing was cloned" "clone" "$SEG"
+  expect_lacks "$label: nothing was pushed" "push" "$SEG"
+}
+forge_down_case down
+expect_lacks "unreachable forge: no summary line" "summary:" "$OUT"
+forge_down_case down-only-existing-dry --only-existing --dry-run
+expect_lacks "unreachable forge, --only-existing --dry-run: no summary line" "summary:" "$OUT"
+expect_lacks "unreachable forge, --only-existing --dry-run: no dry-run verdict line" "dry-run:" "$OUT"
+forge_down_case down-dry --dry-run
+expect_lacks "unreachable forge, --dry-run: no summary line" "summary:" "$OUT"
+expect_lacks "unreachable forge, --dry-run: does not report 'would create' or 'would mirror'" "would" "$OUT"
+forge_down_case down-user --owner-type user
+expect_lacks "unreachable forge, user owner (repository lookup): no summary line" "summary:" "$OUT"
+# --only-existing without --dry-run keeps its per-repository handling: failed, summary, exit 1
+forge_down_case down-only-existing --only-existing
+expect_has "unreachable forge, --only-existing: the repository is counted as failed" "failed=1" "$OUT"
+expect_has "unreachable forge, --only-existing: the lookup says why" "forge unreachable (no HTTP response) looking up alpha" "$OUT"
+
 # 6. the argv record of all the runs above
 ARGV=$(cat "$T/shim/argv.log")
 expect_has "argv record holds the API lookups" "/api/v1/repos/acme/alpha" "$ARGV"
