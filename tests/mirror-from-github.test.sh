@@ -106,8 +106,18 @@ class H(http.server.BaseHTTPRequestHandler):
         if self.headers.get("Authorization") != want:
             self.send_response(401); self.end_headers(); self.wfile.write(b"{}"); return
         page = int(urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)["page"][0])
-        body = open(os.path.join(D, "repos.json")).read() if page == 1 else "[]"
-        self.send_response(200); self.send_header("Content-Type", "application/json"); self.end_headers()
+        # mode (file "mode", default "ok") decides how every page after the first answers
+        try: mode = open(os.path.join(D, "mode")).read().strip()
+        except OSError: mode = "ok"
+        status, body = 200, None
+        if page >= 2 and mode != "ok":
+            status, body = {"p2empty": (200, ""), "p2text": (200, "<html>bad gateway</html>"),
+                            "p2obj": (200, "{}"), "p2msg": (200, '{"message":"x"}'),
+                            "p2fail": (500, '{"message":"boom"}')}[mode]
+        if body is None:  # page N is repos.json (N=1) or repos-N.json; any other page is an empty array
+            f = os.path.join(D, "repos.json" if page == 1 else "repos-%d.json" % page)
+            body = open(f).read() if os.path.exists(f) else "[]"
+        self.send_response(status); self.send_header("Content-Type", "application/json"); self.end_headers()
         self.wfile.write(body.encode())
 s = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
 open(os.path.join(D, "port"), "w").write(str(s.server_address[1]))
@@ -131,7 +141,7 @@ s = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
 open(os.path.join(D, "fport"), "w").write(str(s.server_address[1]))
 s.serve_forever()
 PY
-mkdir -p "$T/stub"; printf '%s' "$GH_TOKEN_OK" >"$T/stub/token"
+mkdir -p "$T/stub"; printf '%s' "$GH_TOKEN_OK" >"$T/stub/token"; printf ok >"$T/stub/mode"
 python3 "$T/stub.py" "$T/stub" & PIDS+=($!)
 python3 "$T/forgestub.py" "$T/stub" & PIDS+=($!)
 for _ in $(seq 1 50); do [ -s "$T/stub/port" ] && [ -s "$T/stub/fport" ] && break; sleep 0.1; done
@@ -158,9 +168,11 @@ norm() { # strip what differs between runs
   sed -E -e 's/[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]{8}Z/<time>/g' -e 's/[0-9a-f]{40}/<sha>/g' \
     -e 's/[0-9a-f]{12}/<sha12>/g' -e "s#$T#<tmp>#g" -e 's/127\.0\.0\.1:[0-9]+/<host>/g'
 }
+# a script that loops forever on a bad listing must fail an assertion (exit 124), not hang the suite
+TMO=(); ! command -v timeout >/dev/null || TMO=(timeout 120)
 run() { # run LABEL ARGS...: sets OUT (stdout+stderr), RC; appends to the transcript if asked
   local label=$1; shift
-  RC=0; OUT=$(cd "$T" && PATH="$T/shim:$PATH" bash "$SUT" --github acme --forge-url "$FORGE" --workdir "$T/work-$label" "$@" 2>&1) || RC=$?
+  RC=0; OUT=$(cd "$T" && PATH="$T/shim:$PATH" "${TMO[@]}" bash "$SUT" --github acme --forge-url "$FORGE" --workdir "$T/work-$label" "$@" 2>&1) || RC=$?
   if [ "$RC" = 126 ] || [ "$RC" = 127 ]; then  # could not execute: every later result would be meaningless
     printf 'FATAL  mirror-from-github.sh could not be executed (rc %s): %s\n' "$RC" "$OUT" >&2; exit 2
   fi
@@ -175,6 +187,20 @@ run() { # run LABEL ARGS...: sets OUT (stdout+stderr), RC; appends to the transc
 forge_refs() { fgit ls-remote "$FORGE/acme/$1.git" 2>/dev/null | grep -v 'refs/pull' | awk '{print $2, $1}' | LC_ALL=C sort; }
 gh_refs() { git -C "$GHDIR/$1.git" for-each-ref --format='%(refname) %(objectname)' | LC_ALL=C sort; }
 repo_http() { curl -sS -o /dev/null -w '%{http_code}' -H "Authorization: token $GOOD_FORGE_TOKEN" "$FORGE/api/v1/repos/acme/$1"; }
+
+# 0. --help prints the leading comment block and nothing else, and needs no credentials
+help_checks() { # help_checks LABEL SCRIPT
+  local label=$1 script=$2 out first n
+  RC=0; out=$(cd "$T" && env -u GITHUB_TOKEN -u FORGE_TOKEN -u FORGE_USER bash "$script" --help 2>&1) || RC=$?
+  first=$(awk '!/^#/ { print NR; exit }' "$script")   # first line of the file that is not a comment
+  n=$(printf '%s\n' "$out" | wc -l)
+  expect_eq "$label --help (no tokens set): exit 0" 0 "$RC"
+  expect_eq "$label --help: no printed line is anything but a comment" 0 "$(grep -c -v '^#' <<<"$out" || true)"
+  expect_has "$label --help: contains the usage line" "usage:" "$out"
+  expect_eq "$label --help: line count equals the leading comment block, counted independently" "$((first - 2))" "$n"
+  expect_eq "$label --help: last line is the last line of the comment block" "$(sed -n "$((first - 1))p" "$script")" "$(tail -n1 <<<"$out")"
+}
+help_checks mirror "$SUT"
 
 # 1. --only-existing: alpha (on the forge, empty) is mirrored; eps (not on the forge) is left alone
 set_list alpha eps
@@ -217,6 +243,67 @@ expect_eq "create: exit 0" 0 "$RC"
 expect_has "create: summary" "mirrored=1" "$OUT"
 expect_eq "create: gamma now exists on the forge" 200 "$(repo_http gamma)"
 expect_eq "create: gamma's refs equal its origin" "$(gh_refs gamma | grep -E 'refs/(heads|tags)/')" "$(forge_refs gamma | grep -E 'refs/(heads|tags)/')"
+
+# 5a. a later GitHub page that is not a JSON array is a listing error: exit 1 before anything is
+#     cloned, pushed or created (the page-2 request is asserted, so the case is really reached)
+argv_since() { tail -n +"$(($1 + 1))" "$T/shim/argv.log"; }
+list_fails() { # list_fails LABEL MODE
+  local label=$1 mode=$2 mark seg before
+  set_list alpha; printf '%s' "$mode" >"$T/stub/mode"
+  before=$(forge_refs alpha); mark=$(wc -l <"$T/shim/argv.log")
+  run "$label" --only-existing
+  printf ok >"$T/stub/mode"
+  seg=$(argv_since "$mark")
+  expect_eq "$label: exit 1" 1 "$RC"
+  expect_has "$label: could not list the repositories" "could not list the repositories of acme on GitHub" "$OUT"
+  expect_lacks "$label: no summary line" "summary:" "$OUT"
+  expect_has "$label: page 2 was requested" "page=2" "$seg"
+  expect_lacks "$label: nothing was cloned" "clone" "$seg"
+  expect_lacks "$label: nothing was pushed" "push" "$seg"
+  expect_lacks "$label: the forge API was not called" "/api/v1" "$seg"
+  expect_eq "$label: forge refs unchanged" "$before" "$(forge_refs alpha)"
+}
+list_fails page2-empty p2empty
+list_fails page2-text p2text
+list_fails page2-object p2obj
+list_fails page2-message p2msg
+list_fails page2-500 p2fail
+# positive control: a real second page is listed and used
+set_list alpha; jq -nc '[{name:"beta",archived:false,private:true,description:"d"}]' >"$T/stub/repos-2.json"
+run page2-ok --only-existing --dry-run
+rm -f "$T/stub/repos-2.json"
+expect_eq "two pages: exit 0" 0 "$RC"
+expect_has "two pages: both repositories listed" "summary: listed=2 mirrored=0 skipped_archived=0 not_on_forge=0 refused=0 failed=0 dry_run=1" "$OUT"
+expect_has "two pages: the page-2 repository is handled" "dry-run: would mirror acme/beta -> acme/beta" "$OUT"
+
+# 5b. an unreachable forge (closed local port) is exit 1 with a clear line, not curl's code (7)
+DEADPORT=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+DEAD="http://127.0.0.1:$DEADPORT"
+set_list alpha
+forge_down_case() { # forge_down_case LABEL ARGS... : sets SEG
+  local label=$1 mark; shift
+  mark=$(wc -l <"$T/shim/argv.log")
+  run "$label" --forge-url "$DEAD" "$@"
+  SEG=$(argv_since "$mark")
+  expect_eq "$label: exit 1" 1 "$RC"
+  expect_has "$label: the message names the forge as unreachable" "unreachable" "$OUT"
+  expect_lacks "$label: nothing was cloned" "clone" "$SEG"
+  expect_lacks "$label: nothing was pushed" "push" "$SEG"
+}
+forge_down_case down
+expect_lacks "unreachable forge: no summary line" "summary:" "$OUT"
+forge_down_case down-only-existing-dry --only-existing --dry-run
+expect_lacks "unreachable forge, --only-existing --dry-run: no summary line" "summary:" "$OUT"
+expect_lacks "unreachable forge, --only-existing --dry-run: no dry-run verdict line" "dry-run:" "$OUT"
+forge_down_case down-dry --dry-run
+expect_lacks "unreachable forge, --dry-run: no summary line" "summary:" "$OUT"
+expect_lacks "unreachable forge, --dry-run: does not report 'would create' or 'would mirror'" "would" "$OUT"
+forge_down_case down-user --owner-type user
+expect_lacks "unreachable forge, user owner (repository lookup): no summary line" "summary:" "$OUT"
+# --only-existing without --dry-run keeps its per-repository handling: failed, summary, exit 1
+forge_down_case down-only-existing --only-existing
+expect_has "unreachable forge, --only-existing: the repository is counted as failed" "failed=1" "$OUT"
+expect_has "unreachable forge, --only-existing: the lookup says why" "forge unreachable (no HTTP response) looking up alpha" "$OUT"
 
 # 6. the argv record of all the runs above
 ARGV=$(cat "$T/shim/argv.log")

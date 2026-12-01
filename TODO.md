@@ -1,6 +1,6 @@
 # TODO
 
-Open work on the kit, as of 2026-11-29. Work that is finished and verified is recorded in the README's [Verification status](README.md#verification-status), not here. Nothing in this file is a secret, and it names no host, repository or person.
+Open work on the kit, as of 2026-12-01. Work that is finished and verified is recorded in the README's [Verification status](README.md#verification-status), not here. Nothing in this file is a secret, and it names no host, repository or person.
 
 ## Verify on the next real run
 
@@ -10,9 +10,6 @@ The first nightly run of `verify-heads.sh` and of the real mirror with the token
 
 ## Known defects
 
-- [ ] `mirror-from-github.sh`: a later GitHub page that answers HTTP 200 with an empty body ends the listing silently, and the run still exits 0 having mirrored only the repositories listed so far. `verify-heads.sh` treats such a page as a listing error (exit 1); the mirror script should do the same, with a test.
-- [ ] `mirror-from-github.sh`: with an unreachable forge and no `--only-existing`, the run exits with curl's own code (6, 7 or 52) instead of the documented 1.
-- [ ] `mirror-from-github.sh --help` prints six lines of code after the header comment.
 - [ ] `verify-heads.sh`: `--status-file=PATH` (one word) is rejected as an unknown argument and an existing status file is not replaced. Only `--status-file PATH` is recognised.
 - [ ] `verify-heads.sh`: a status path that starts with a dash cannot be written, because `mktemp` and `mv` are called without `--`.
 - [ ] `verify-heads.sh`: after SIGTERM or SIGHUP sent to the process group during a git call, a `timeout` or `git` child can outlive the script until git's own limit ends it (up to 120 s).

@@ -49,7 +49,7 @@ while [ $# -gt 0 ]; do
     --dry-run) DRY=1; shift ;;
     --only-existing) ONLY_EXISTING=1; shift ;;
     --overwrite-forge) OVERWRITE=1; shift ;;
-    -h|--help) sed -n '2,36p' "$0"; exit 0 ;;
+    -h|--help) awk 'NR > 1 { if (/^#/) print; else exit }' "$0"; exit 0 ;;
     *) die "unknown argument: $1" ;;
   esac
 done
@@ -84,22 +84,31 @@ curl_h() {
 }
 
 forge_api() { # forge_api METHOD PATH [json-body] -> prints "<body>\n<http code>"
-  local method=$1 path=$2 data=${3:-}
+  # A transport failure (refused, unresolved, timed out, reset) comes back as HTTP 000 and a
+  # zero status, not as curl's own exit code leaking out through pipefail and `set -e`.
+  local method=$1 path=$2 data=${3:-} rc=0
   if [ -n "$data" ]; then
     curl_h "Authorization: token $FORGE_TOKEN" -sS -X "$method" -H 'Content-Type: application/json' \
-      -d "$data" -w '\n%{http_code}' "$FORGE_URL/api/v1$path"
+      -d "$data" -w '\n%{http_code}' "$FORGE_URL/api/v1$path" || rc=$?
   else
-    curl_h "Authorization: token $FORGE_TOKEN" -sS -X "$method" -w '\n%{http_code}' "$FORGE_URL/api/v1$path"
+    curl_h "Authorization: token $FORGE_TOKEN" -sS -X "$method" -w '\n%{http_code}' "$FORGE_URL/api/v1$path" || rc=$?
   fi
+  [ "$rc" -eq 0 ] || printf '\n000\n'
+  return 0
 }
+
+# forge_down CODE: true when forge_api got no HTTP answer at all (HTTP 000 is transport failure).
+forge_down() { [ "$1" = 000 ] || [ -z "$1" ]; }
 
 ensure_owner() {
   [ "$OWNER_TYPE" = user ] && return 0
   local code
   code=$(forge_api GET "/orgs/$FORGE_OWNER" | tail -n1)
+  if forge_down "$code"; then die "the forge is unreachable (no HTTP response); nothing was changed"; fi
   if [ "$code" = 200 ]; then return 0; fi
   [ "$DRY" = 0 ] || { log INFO "dry-run: would create forge org $FORGE_OWNER"; return 0; }
   code=$(forge_api POST /orgs "$(jq -nc --arg u "$FORGE_OWNER" '{username:$u,visibility:"private"}')" | tail -n1)
+  if forge_down "$code"; then die "the forge is unreachable (no HTTP response) while creating org $FORGE_OWNER"; fi
   [ "$code" = 201 ] || die "could not create forge org $FORGE_OWNER (HTTP $code)"
   log INFO "created forge org $FORGE_OWNER (private)"
 }
@@ -107,11 +116,13 @@ ensure_owner() {
 ensure_repo() { # ensure_repo NAME PRIVATE(true|false) DESCRIPTION
   local name=$1 private=$2 desc=$3 code path body
   code=$(forge_api GET "/repos/$FORGE_OWNER/$name" | tail -n1)
+  if forge_down "$code"; then die "the forge is unreachable (no HTTP response) looking up $FORGE_OWNER/$name"; fi
   [ "$code" = 200 ] && return 0
   [ "$DRY" = 0 ] || { log INFO "dry-run: would create forge repo $FORGE_OWNER/$name"; return 0; }
   if [ "$OWNER_TYPE" = org ]; then path="/orgs/$FORGE_OWNER/repos"; else path=/user/repos; fi
   body=$(jq -nc --arg n "$name" --arg d "$desc" --argjson p "$private" '{name:$n,description:$d,private:$p,auto_init:false}')
   code=$(forge_api POST "$path" "$body" | tail -n1)
+  if forge_down "$code"; then die "the forge is unreachable (no HTTP response) creating $FORGE_OWNER/$name"; fi
   case $code in 201|409) ;; *) die "could not create $FORGE_OWNER/$name (HTTP $code)" ;; esac
 }
 
@@ -121,9 +132,10 @@ list_repos() { # prints one JSON object per line: name, private, archived, descr
     if [ "$GH_IS_USER" = 1 ]; then url="$GITHUB_API/users/$GH_OWNER/repos?per_page=100&page=$page&type=owner"
     else url="$GITHUB_API/orgs/$GH_OWNER/repos?per_page=100&page=$page&type=all"; fi
     chunk=$(curl_h "Authorization: Bearer $GITHUB_TOKEN" -fsS -H 'Accept: application/vnd.github+json' "$url") || return 1
-    n=$(jq length <<<"$chunk") || return 1
+    # an empty or non-JSON page, or a JSON object (an error document), must not end the listing quietly
+    n=$(jq -e 'if type == "array" then length else error("not an array") end' <<<"$chunk" 2>/dev/null) || return 1
     [ "$n" -gt 0 ] || break
-    jq -c '.[] | {name, private, archived, description: (.description // "")}' <<<"$chunk"
+    jq -c '.[] | {name, private, archived, description: (.description // "")}' <<<"$chunk" || return 1
     page=$((page + 1))
   done
 }
@@ -163,6 +175,7 @@ mirror_one() {
   local name=$1 private=$2 desc=$3 dir="$WORKDIR/$1.git" url="$FORGE_URL/$FORGE_OWNER/$1.git" code rc out
   if [ "$ONLY_EXISTING" = 1 ]; then
     code=$(forge_api GET "/repos/$FORGE_OWNER/$name" | tail -n1)
+    if forge_down "$code"; then log ERROR "forge unreachable (no HTTP response) looking up $name"; return 1; fi
     case $code in 200) ;; 404) return 4 ;; *) log ERROR "forge lookup of $name returned HTTP $code"; return 1 ;; esac
   else
     ensure_repo "$name" "$private" "$desc" || return 1
@@ -207,6 +220,7 @@ while IFS= read -r repo; do
   if [ "$DRY" = 1 ]; then
     if [ "$ONLY_EXISTING" = 1 ]; then
       code=$(forge_api GET "/repos/$FORGE_OWNER/$name" | tail -n1)
+      if forge_down "$code"; then die "the forge is unreachable (no HTTP response) looking up $FORGE_OWNER/$name; dry run stopped"; fi
       if [ "$code" = 200 ]; then log INFO "dry-run: would mirror $GH_OWNER/$name -> $FORGE_OWNER/$name"
       else log INFO "dry-run: $name is not on the forge (HTTP $code); --only-existing would skip it"; fi
     else
