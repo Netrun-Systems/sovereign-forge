@@ -261,8 +261,6 @@ Found by the same reviews and not fixed yet. The full list of open work is in [T
 
 | Defect | Effect |
 |---|---|
-| `mirror-from-github.sh`: a later GitHub page that answers HTTP 200 with an empty body ends the listing silently | The run mirrors only the repositories listed up to that page and still exits 0 (seen: 4 listed where there were more). An HTTP error on a later page does abort, as the 2026-11-25 row says. `verify-heads.sh` treats such a page as a listing error and exits 1 |
-| `mirror-from-github.sh`: an unreachable forge when `--only-existing` is not given | The run exits with curl's own code (6, 7 or 52), not the documented 1 |
 | `verify-heads.sh`: `--status-file=PATH` written as one word | It is rejected as an unknown argument and an existing status file is not replaced. Only the two-word form `--status-file PATH` is recognised |
 | Both scripts: a token that contains a line feed | It breaks the input given to `curl -K -`: a trailing line feed made curl refuse to run, and a crafted second line was acted on by curl. Tokens come from the operator's own environment and a real token cannot contain a line feed, so this is hardening |
 
@@ -277,6 +275,17 @@ The first nightly run after the two changes of 2026-11-28 (the token header on `
 | The repository refused on 2026-11-28 mirrors cleanly after its clean-up | It was not refused. Its default branch moved forward as an ordinary fast-forward, not a forced update, and two new branches were created |
 | `verify-heads.sh`, its first unattended run | Run by the same service straight after the mirror. Summary: `listed=62 match=43 diff=0 error=0 absent_on_forge=6 skipped_archived=13 at=2026-11-29T09:32:23Z`. The status file and the heads log were both written at that time and agree. Both the mirror (`mirrored=43`) and the heads check (`match=43`) counted 43, and the heads check found no difference and no error straight after the mirror |
 | No token material in the service's output | A search for token prefixes, an access-token user in a URL, `Authorization` headers and URLs carrying credentials over the service's journal since 2026-11-28 (2,205 lines), the last-run log, the heads log and both status files found nothing. This checks what was written down. No mirror process was running when the check was made, so the process list of a live run was not observed |
+
+### Checked, 2026-12-01
+
+Three open defects of `mirror-from-github.sh` were fixed in the source tree: a later GitHub page that is empty, not JSON or a JSON object is now a listing error (exit 1, nothing cloned or pushed); an unreachable forge exits 1 with a clear line instead of curl's code (6, 7 or 52), including under `--dry-run`; `--help` prints only the header comment. The copy that runs our nightly (main `cfa0c3a`) does not have these changes until it is redeployed. Nothing here was run against github.com or a real forge.
+
+| Checked | How |
+|---|---|
+| Both test suites before and after the change | From a `git archive` of each tree extracted onto WSL's native filesystem, run as root against a throwaway Forgejo 15.0.12 container (SQLite) from the pinned image, a stubbed GitHub API and local file origins. Before (main `f54271f`): `tests/mirror-from-github.test.sh` 40 passed, 0 failed; `tests/verify-heads.test.sh` 89 passed, 0 failed. After: `tests/mirror-from-github.test.sh` 116 passed, 0 failed (76 new); `tests/verify-heads.test.sh` 94 passed, 0 failed (5 new). Every earlier assertion is unchanged and still passes |
+| The new mirror assertions fail on the old script | The new test file run against the old `mirror-from-github.sh` (main `f54271f`): 90 passed, 26 failed. The failures are the empty-page, JSON-object-page, unreachable-forge and `--help` cases; the non-JSON and HTTP 500 page cases pass on both, as they should. Against a page 2 that answers with an error document on every page the old script never finished: the listing loop did not end, so the test run now gives the script 120 seconds and fails the assertion (exit 124) |
+| shellcheck, `bash -n`, no-secrets tripwire | shellcheck 0.11.0 (container) over `scripts/*.sh`, `cloud-init/bootstrap.sh` and `tests/*.sh`: no findings. `bash -n` on every script and test: clean. `scripts/check-no-secrets.sh`: PASS |
+| Not checked | The fixes were not run against github.com or a real forge, and no timeout or mid-run outage was simulated: the closed-port test covers a refused connection only |
 
 ### Not checked
 
