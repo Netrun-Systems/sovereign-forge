@@ -121,9 +121,10 @@ list_repos() { # prints one JSON object per line: name, private, archived, descr
     if [ "$GH_IS_USER" = 1 ]; then url="$GITHUB_API/users/$GH_OWNER/repos?per_page=100&page=$page&type=owner"
     else url="$GITHUB_API/orgs/$GH_OWNER/repos?per_page=100&page=$page&type=all"; fi
     chunk=$(curl_h "Authorization: Bearer $GITHUB_TOKEN" -fsS -H 'Accept: application/vnd.github+json' "$url") || return 1
-    n=$(jq length <<<"$chunk") || return 1
+    # an empty or non-JSON page, or a JSON object (an error document), must not end the listing quietly
+    n=$(jq -e 'if type == "array" then length else error("not an array") end' <<<"$chunk" 2>/dev/null) || return 1
     [ "$n" -gt 0 ] || break
-    jq -c '.[] | {name, private, archived, description: (.description // "")}' <<<"$chunk"
+    jq -c '.[] | {name, private, archived, description: (.description // "")}' <<<"$chunk" || return 1
     page=$((page + 1))
   done
 }
