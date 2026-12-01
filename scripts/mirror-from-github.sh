@@ -49,7 +49,7 @@ while [ $# -gt 0 ]; do
     --dry-run) DRY=1; shift ;;
     --only-existing) ONLY_EXISTING=1; shift ;;
     --overwrite-forge) OVERWRITE=1; shift ;;
-    -h|--help) sed -n '2,36p' "$0"; exit 0 ;;
+    -h|--help) awk 'NR > 1 { if (/^#/) print; else exit }' "$0"; exit 0 ;;
     *) die "unknown argument: $1" ;;
   esac
 done

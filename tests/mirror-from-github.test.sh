@@ -188,6 +188,20 @@ forge_refs() { fgit ls-remote "$FORGE/acme/$1.git" 2>/dev/null | grep -v 'refs/p
 gh_refs() { git -C "$GHDIR/$1.git" for-each-ref --format='%(refname) %(objectname)' | LC_ALL=C sort; }
 repo_http() { curl -sS -o /dev/null -w '%{http_code}' -H "Authorization: token $GOOD_FORGE_TOKEN" "$FORGE/api/v1/repos/acme/$1"; }
 
+# 0. --help prints the leading comment block and nothing else, and needs no credentials
+help_checks() { # help_checks LABEL SCRIPT
+  local label=$1 script=$2 out first n
+  RC=0; out=$(cd "$T" && env -u GITHUB_TOKEN -u FORGE_TOKEN -u FORGE_USER bash "$script" --help 2>&1) || RC=$?
+  first=$(awk '!/^#/ { print NR; exit }' "$script")   # first line of the file that is not a comment
+  n=$(printf '%s\n' "$out" | wc -l)
+  expect_eq "$label --help (no tokens set): exit 0" 0 "$RC"
+  expect_eq "$label --help: no printed line is anything but a comment" 0 "$(grep -c -v '^#' <<<"$out" || true)"
+  expect_has "$label --help: contains the usage line" "usage:" "$out"
+  expect_eq "$label --help: line count equals the leading comment block, counted independently" "$((first - 2))" "$n"
+  expect_eq "$label --help: last line is the last line of the comment block" "$(sed -n "$((first - 1))p" "$script")" "$(tail -n1 <<<"$out")"
+}
+help_checks mirror "$SUT"
+
 # 1. --only-existing: alpha (on the forge, empty) is mirrored; eps (not on the forge) is left alone
 set_list alpha eps
 run only-existing --only-existing

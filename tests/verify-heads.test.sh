@@ -159,6 +159,14 @@ SUMMARY_EQUAL="summary: listed=2 match=1 diff=0 error=0 absent_on_forge=0 skippe
 RC=0; HELP=$("$SUT" --help 2>&1) || RC=$?
 expect_eq "direct call (committed executable bit): --help exits 0" 0 "$RC"
 expect_has "direct call: --help prints the usage" "usage: verify-heads.sh" "$HELP"
+# --help prints the leading comment block and nothing else, and needs no credentials
+RC=0; HELP=$(cd "$T" && env -u GITHUB_TOKEN -u FORGE_TOKEN -u FORGE_USER bash "$SUT" --help 2>&1) || RC=$?
+FIRST_CODE_LINE=$(awk '!/^#/ { print NR; exit }' "$SUT")   # first line of the file that is not a comment
+expect_eq "--help (no tokens set): exit 0" 0 "$RC"
+expect_eq "--help: no printed line is anything but a comment" 0 "$(grep -c -v '^#' <<<"$HELP" || true)"
+expect_has "--help: contains the usage line" "usage:" "$HELP"
+expect_eq "--help: line count equals the leading comment block, counted independently" "$((FIRST_CODE_LINE - 2))" "$(printf '%s\n' "$HELP" | wc -l)"
+expect_eq "--help: last line is the last line of the comment block" "$(sed -n "$((FIRST_CODE_LINE - 1))p" "$SUT")" "$(tail -n1 <<<"$HELP")"
 
 # 1. all heads equal; the archived repository is skipped. alpha also has a GitHub ref whose
 #    name merely ENDS with refs/heads/..., which must not be compared.
