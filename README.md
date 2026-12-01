@@ -278,7 +278,7 @@ The first nightly run after the two changes of 2026-11-28 (the token header on `
 
 ### Checked, 2026-12-01
 
-Three open defects of `mirror-from-github.sh` were fixed in the source tree: a later GitHub page that is empty, not JSON or a JSON object is now a listing error (exit 1, nothing cloned or pushed); an unreachable forge exits 1 with a clear line instead of curl's code (6, 7 or 52), including under `--dry-run`; `--help` prints only the header comment. The copy that runs our nightly (main `cfa0c3a`) does not have these changes until it is redeployed. Nothing here was run against github.com or a real forge.
+Three open defects of `mirror-from-github.sh` were fixed in the source tree: a later GitHub page that is empty, not JSON or a JSON object is now a listing error (exit 1, nothing cloned or pushed); an unreachable forge exits 1 with a clear line instead of curl's code (6, 7 or 52), including under `--dry-run` for an organisation owner (a `--dry-run` with `--owner-type user` makes no forge call, so it still reports what it would mirror); `--help` prints only the header comment. The copy that runs our nightly (main `cfa0c3a`) does not have these changes until it is redeployed. Nothing here was run against github.com or a real forge.
 
 | Checked | How |
 |---|---|
