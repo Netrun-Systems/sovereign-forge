@@ -20,6 +20,7 @@ CT="verify-heads-test-$$"
 STUB_PID=""
 cleanup() {
   [ -z "$STUB_PID" ] || kill "$STUB_PID" 2>/dev/null || true
+  [ -z "${HIT_PID:-}" ] || kill "$HIT_PID" 2>/dev/null || true
   docker rm -fv "$CT" >/dev/null 2>&1 || true   # -v: the image declares a volume; do not leak one per run
   rm -rf "$T"
 }
@@ -329,6 +330,76 @@ expect_has "argv log holds the API calls" "/api/v1/repos/" "$ARGV"
 expect_lacks "GitHub token is not in any argument list" "$GH_TOKEN_OK" "$ARGV"
 expect_lacks "forge token is not in any argument list" "$FORGE_TOKEN" "$ARGV"
 expect_lacks "no authorization header in any argument list" "uthorization" "$ARGV"
+
+# D8. A control character in a credential is refused up front, before curl or git is started.
+#     The listener stands in for the URL a crafted token would try to make curl fetch.
+mkdir -p "$T/hit"
+cat >"$T/hitstub.py" <<'PY'
+import http.server, os, sys
+D = sys.argv[1]
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def do_GET(self):
+        open(os.path.join(D, "hits"), "a").write(self.path + "\n")
+        self.send_response(200); self.end_headers(); self.wfile.write(b"{}")
+s = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+open(os.path.join(D, "port"), "w").write(str(s.server_address[1]))
+s.serve_forever()
+PY
+python3 "$T/hitstub.py" "$T/hit" & HIT_PID=$!
+for _ in $(seq 1 50); do [ -s "$T/hit/port" ] && break; sleep 0.1; done
+HIT_PORT=$(cat "$T/hit/port")
+LF=$'\n' CR=$'\r' TAB=$'\t'
+INJECT="CTLTOKEN${LF}url = \"http://127.0.0.1:$HIT_PORT/hit\""
+# curl acts on the unquoted form (the quoted one is rejected as malformed): this is the line that is fetched
+INJECT_BARE="CTLTOKEN${LF}url = http://127.0.0.1:$HIT_PORT/hit"
+ctl_case() { # ctl_case LABEL VARNAME VALUE: the status file's earlier success line must be replaced
+  local label=$1 var=$2 val=$3 old mark seg sf="$T/status-ctl"
+  old=${!var}; : >"$T/hit/hits"; mark=$(wc -l <"$T/shim/argv.log")
+  printf '%s\n' "$SUMMARY_EQUAL at=2000-01-01T00:00:00Z" >"$sf"
+  export "$var=$val"
+  PATH="$T/shim:$PATH" run --status-file "$sf"
+  export "$var=$old"
+  seg=$(tail -n +"$((mark + 1))" "$T/shim/argv.log")
+  expect_eq "control character, $label: exit 1" 1 "$RC"
+  expect_has "control character, $label: the message names $var" "$var contains a control character" "$ERR"
+  expect_lacks "control character, $label: the token text is not in stdout or stderr" "CTLTOKEN" "$OUT$ERR"
+  expect_lacks "control character, $label: the injected URL is not in stdout or stderr" "/hit" "$OUT$ERR"
+  expect_eq "control character, $label: no curl or git was started" none "$([ -z "$seg" ] && echo none || echo started)"
+  expect_eq "control character, $label: the listener saw 0 hits" 0 "$(wc -l <"$T/hit/hits")"
+  expect_match "control character, $label: the status file holds the failure line" '^summary: failed reason=aborted at=[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$' "$(cat "$sf")"
+  expect_lacks "control character, $label: the earlier success line is gone" "match=1" "$(cat "$sf")"
+  expect_lacks "control character, $label: the status file holds no token text" "CTLTOKEN" "$(cat "$sf")"
+}
+set_list alpha
+ctl_case github-lf GITHUB_TOKEN "CTLTOKEN$LF"
+ctl_case github-inject GITHUB_TOKEN "$INJECT"
+ctl_case github-inject-bare GITHUB_TOKEN "$INJECT_BARE"
+ctl_case github-cr GITHUB_TOKEN "CTLTOKEN$CR"
+ctl_case github-tab GITHUB_TOKEN "CTLTOKEN${TAB}x"
+ctl_case forge-lf FORGE_TOKEN "CTLTOKEN$LF"
+ctl_case forge-inject FORGE_TOKEN "$INJECT"
+ctl_case forge-inject-bare FORGE_TOKEN "$INJECT_BARE"
+ctl_case forge-cr FORGE_TOKEN "CTLTOKEN$CR"
+ctl_case forge-tab FORGE_TOKEN "CTLTOKEN${TAB}x"
+ctl_case user-lf FORGE_USER "CTLTOKEN$LF"
+ctl_case user-cr FORGE_USER "CTLTOKEN$CR"
+ctl_case user-inject FORGE_USER "$INJECT"
+
+# D8 half-deploy guard: this script next to a lib.sh that predates require_single_line must fail
+# loudly instead of skipping the check. The old lib.sh is the current one cut at the new function.
+mkdir -p "$T/half"
+awk '/^# require_single_line/ { m = 1; exit } { l[n++] = $0 } END { if (m && n > 0 && l[n-1] == "") n--; for (i = 0; i < n; i++) print l[i] }' \
+  "$(dirname "$SUT")/lib.sh" >"$T/half/lib.sh"
+cp "$SUT" "$T/half/verify-heads.sh"
+mark=$(wc -l <"$T/shim/argv.log")
+printf '%s\n' "$SUMMARY_EQUAL at=2000-01-01T00:00:00Z" >"$T/status-half"
+RC=0; OUT=$(PATH="$T/shim:$PATH" bash "$T/half/verify-heads.sh" --github acme --forge-url "$FORGE" --status-file "$T/status-half" 2>"$T/err") || RC=$?; ERR=$(cat "$T/err")
+expect_eq "half-deploy (old lib.sh): exit 1" 1 "$RC"
+expect_has "half-deploy: the message says lib.sh is older" "lib.sh is older than this script; redeploy lib.sh and both scripts together" "$ERR"
+expect_lacks "half-deploy: the message names no host" "127.0.0.1" "$ERR"
+expect_eq "half-deploy: no curl or git was started" none "$([ -z "$(tail -n +"$((mark + 1))" "$T/shim/argv.log")" ] && echo none || echo started)"
+expect_match "half-deploy: the status file holds the failure line" '^summary: failed reason=aborted at=' "$(cat "$T/status-half")"
 
 # 9e. fatal signals replace a previous success line (a hung GitHub listing; the whole process
 #     group is signalled, the way timeout(1) does it). INT needs SIGINT restored to its default,

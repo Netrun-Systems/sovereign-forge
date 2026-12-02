@@ -342,5 +342,70 @@ ARGV2=$(cat "$T/shim/argv.log")
 expect_lacks "odd tokens are on no argument list" "b\\c" "$ARGV2"
 expect_lacks "odd forge token is on no argument list" "y\\z" "$ARGV2"
 
+# D8. A control character in a credential is refused up front, before curl or git is started.
+#     The listener stands in for the URL a crafted token would try to make curl fetch.
+mkdir -p "$T/hit"
+cat >"$T/hitstub.py" <<'PY'
+import http.server, os, sys
+D = sys.argv[1]
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def do_GET(self):
+        open(os.path.join(D, "hits"), "a").write(self.path + "\n")
+        self.send_response(200); self.end_headers(); self.wfile.write(b"{}")
+s = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+open(os.path.join(D, "port"), "w").write(str(s.server_address[1]))
+s.serve_forever()
+PY
+python3 "$T/hitstub.py" "$T/hit" & HIT_PID=$!
+PIDS+=("$HIT_PID")
+for _ in $(seq 1 50); do [ -s "$T/hit/port" ] && break; sleep 0.1; done
+HIT_PORT=$(cat "$T/hit/port")
+LF=$'\n' CR=$'\r' TAB=$'\t'
+INJECT="CTLTOKEN${LF}url = \"http://127.0.0.1:$HIT_PORT/hit\""
+# curl acts on the unquoted form (the quoted one is rejected as malformed): this is the line that is fetched
+INJECT_BARE="CTLTOKEN${LF}url = http://127.0.0.1:$HIT_PORT/hit"
+ctl_case() { # ctl_case LABEL VARNAME VALUE
+  local label=$1 var=$2 val=$3 old mark seg
+  old=${!var}; : >"$T/hit/hits"; mark=$(wc -l <"$T/shim/argv.log")
+  export "$var=$val"
+  run "ctl-$label" --only-existing --dry-run
+  export "$var=$old"
+  seg=$(argv_since "$mark")
+  expect_eq "control character, $label: exit 1" 1 "$RC"
+  expect_has "control character, $label: the message names $var" "$var contains a control character" "$OUT"
+  expect_lacks "control character, $label: the token text is not in the output" "CTLTOKEN" "$OUT"
+  expect_lacks "control character, $label: the injected URL is not in the output" "/hit" "$OUT"
+  expect_eq "control character, $label: no curl or git was started" none "$([ -z "$seg" ] && echo none || echo started)"
+  expect_eq "control character, $label: the listener saw 0 hits" 0 "$(wc -l <"$T/hit/hits")"
+}
+set_list alpha
+ctl_case github-lf GITHUB_TOKEN "CTLTOKEN$LF"
+ctl_case github-inject GITHUB_TOKEN "$INJECT"
+ctl_case github-inject-bare GITHUB_TOKEN "$INJECT_BARE"
+ctl_case github-cr GITHUB_TOKEN "CTLTOKEN$CR"
+ctl_case github-tab GITHUB_TOKEN "CTLTOKEN${TAB}x"
+ctl_case forge-lf FORGE_TOKEN "CTLTOKEN$LF"
+ctl_case forge-inject FORGE_TOKEN "$INJECT"
+ctl_case forge-inject-bare FORGE_TOKEN "$INJECT_BARE"
+ctl_case forge-cr FORGE_TOKEN "CTLTOKEN$CR"
+ctl_case forge-tab FORGE_TOKEN "CTLTOKEN${TAB}x"
+ctl_case user-lf FORGE_USER "CTLTOKEN$LF"
+ctl_case user-cr FORGE_USER "CTLTOKEN$CR"
+ctl_case user-inject FORGE_USER "$INJECT"
+
+# D8 half-deploy guard: this script next to a lib.sh that predates require_single_line must fail
+# loudly instead of skipping the check. The old lib.sh is the current one cut at the new function.
+mkdir -p "$T/half"
+awk '/^# require_single_line/ { m = 1; exit } { l[n++] = $0 } END { if (m && n > 0 && l[n-1] == "") n--; for (i = 0; i < n; i++) print l[i] }' \
+  "$(dirname "$SUT")/lib.sh" >"$T/half/lib.sh"
+cp "$SUT" "$T/half/mirror-from-github.sh"
+mark=$(wc -l <"$T/shim/argv.log")
+RC=0; OUT=$(cd "$T" && PATH="$T/shim:$PATH" bash "$T/half/mirror-from-github.sh" --github acme --forge-url "$FORGE" --workdir "$T/work-half" --only-existing --dry-run 2>&1) || RC=$?
+expect_eq "half-deploy (old lib.sh): exit 1" 1 "$RC"
+expect_has "half-deploy: the message says lib.sh is older" "lib.sh is older than this script; redeploy lib.sh and both scripts together" "$OUT"
+expect_lacks "half-deploy: the message names no host" "127.0.0.1" "$OUT"
+expect_eq "half-deploy: no curl or git was started" none "$([ -z "$(argv_since "$mark")" ] && echo none || echo started)"
+
 printf '\n%d passed, %d failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]
