@@ -262,7 +262,6 @@ Found by the same reviews and not fixed yet. The full list of open work is in [T
 | Defect | Effect |
 |---|---|
 | `verify-heads.sh`: `--status-file=PATH` written as one word | It is rejected as an unknown argument and an existing status file is not replaced. Only the two-word form `--status-file PATH` is recognised |
-| Both scripts: a token that contains a line feed | It breaks the input given to `curl -K -`: a trailing line feed made curl refuse to run, and a crafted second line was acted on by curl. Tokens come from the operator's own environment and a real token cannot contain a line feed, so this is hardening |
 
 ### Checked, 2026-11-29
 
@@ -286,6 +285,18 @@ Three open defects of `mirror-from-github.sh` were fixed in the source tree: a l
 | The new mirror assertions fail on the old script | The new test file run against the old `mirror-from-github.sh` (main `f54271f`): 90 passed, 26 failed. The failures are the empty-page, JSON-object-page, unreachable-forge and `--help` cases; the non-JSON and HTTP 500 page cases pass on both, as they should. Against a page 2 that answers with an error document on every page the old script never finished: the listing loop did not end, so the test run now gives the script 120 seconds and fails the assertion (exit 124) |
 | shellcheck, `bash -n`, no-secrets tripwire | shellcheck 0.11.0 (container) over `scripts/*.sh`, `cloud-init/bootstrap.sh` and `tests/*.sh`: no findings. `bash -n` on every script and test: clean. `scripts/check-no-secrets.sh`: PASS |
 | Not checked | The fixes were not run against github.com or a real forge, and no timeout or mid-run outage was simulated: the closed-port test covers a refused connection only |
+
+### Checked, 2026-12-01: control characters in credentials
+
+Both scripts now refuse a `GITHUB_TOKEN`, `FORGE_TOKEN` or `FORGE_USER` that contains a control character (line feed, carriage return, tab and the rest of `[[:cntrl:]]`) before any `curl` or `git` is started. The check is a new function in `scripts/lib.sh`, `require_single_line`; each script calls it right after its "variable is set" checks and exits 1 with a line that names the variable and never its value. In `verify-heads.sh` the exit happens after the status file is known, so the failure line (`failed reason=aborted`) replaces an earlier success line. Each script also checks that `lib.sh` has the new function and says "lib.sh is older than this script" if it does not. The copy that runs our nightly (main `16956af`) does not have the check until `lib.sh` and both scripts are redeployed together; a new script next to an old `lib.sh` stops with the message above rather than skipping the check. Nothing here was run against github.com or a real forge, and no real token was used.
+
+| Checked | How |
+|---|---|
+| Both suites before and after | From a `git archive` of each tree extracted onto WSL's native filesystem, run as root against a throwaway Forgejo 15.0.12 container (SQLite) from the pinned image, a stubbed GitHub API and local file origins. Before (main `16956af`): `tests/mirror-from-github.test.sh` 116 passed, 0 failed; `tests/verify-heads.test.sh` 94 passed, 0 failed. After: 198 passed, 0 failed (82 new) and 216 passed, 0 failed (122 new). Every earlier assertion is unchanged and still passes |
+| The new assertions fail on the old scripts | The new test files run against the old scripts and old `lib.sh` (main `16956af`): the mirror suite 160 passed, 38 failed; the heads suite 163 passed, 53 failed. In both, a token of the form line feed plus an unquoted `url = ...` line made the old script's `curl` fetch that URL (the listener counted 1 hit in each of the two cases that carry it); the quoted form is rejected by curl as malformed and was not fetched. A run started with `nohup` ignores SIGHUP and fails the heads suite's SIGHUP case, so the suites were run without it |
+| New tests, both suites | In each suite, a token ending in a line feed, a token holding a line feed followed by a `url = "..."` line that points at a local listener, a carriage return and a tab, for each of the three variables: exit 1, the message names the variable, the token text is in neither stdout nor stderr, no `curl` or `git` was started (PATH shims record every call), and the listener counted 0 hits. In the heads suite the status file holds the failure line and an earlier success line is gone. A third case in each suite runs the new script beside a `lib.sh` cut before the new function and expects the guard's message. The earlier odd-token cases (quote, backslash, space, leading dash) are unchanged and still authenticate |
+| shellcheck, `bash -n`, no-secrets tripwire | shellcheck 0.11.0 (container) over `scripts/*.sh`, `cloud-init/bootstrap.sh` and `tests/*.sh`: no findings. `bash -n` on every script and test: clean. `scripts/check-no-secrets.sh`: PASS |
+| Not checked | Other control characters than line feed, carriage return and tab were not tried one by one; the test relies on the shell's `[[:cntrl:]]` class. A non-ASCII token was not tried |
 
 ### Not checked
 

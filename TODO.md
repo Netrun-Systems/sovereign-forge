@@ -14,7 +14,6 @@ The first nightly run of `verify-heads.sh` and of the real mirror with the token
 - [ ] `verify-heads.sh`: a status path that starts with a dash cannot be written, because `mktemp` and `mv` are called without `--`.
 - [ ] `verify-heads.sh`: after SIGTERM or SIGHUP sent to the process group during a git call, a `timeout` or `git` child can outlive the script until git's own limit ends it (up to 120 s).
 - [ ] `verify-heads.sh`: a signal that lands in the one-command window while the finished summary is renamed into place turns a real success into a failure line. It errs on the safe side.
-- [ ] Both scripts: a token that contains a line feed breaks the input given to `curl -K -`. A trailing line feed made curl refuse to run (`mirror-from-github.sh`), and a crafted second line was acted on by curl (`verify-heads.sh`). Reject such a token up front in both. Tokens come from the operator's own environment, so this is hardening.
 
 ## Tests
 
