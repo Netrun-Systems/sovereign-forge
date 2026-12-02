@@ -113,6 +113,9 @@ GITHUB_GIT_BASE=${GITHUB_GIT_BASE%/}
 : "${GITHUB_TOKEN:?set GITHUB_TOKEN (read access to the source repositories)}"
 : "${FORGE_TOKEN:?set FORGE_TOKEN (forge access token)}"
 : "${FORGE_USER:?set FORGE_USER (forge username that owns FORGE_TOKEN)}"
+# a control character in a credential would change the curl config line or the header built from it
+declare -F require_single_line >/dev/null || die "lib.sh is older than this script; redeploy lib.sh and both scripts together"
+require_single_line GITHUB_TOKEN FORGE_TOKEN FORGE_USER
 need git curl jq base64 join timeout
 
 b64() { printf '%s' "$1" | base64 | tr -d '\n'; }

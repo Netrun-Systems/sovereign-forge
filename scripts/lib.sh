@@ -35,3 +35,16 @@ env_get() {
   line=$(grep -E "^${key}=" "$file" 2>/dev/null | tail -n1 || true)
   printf '%s' "${line#*=}"
 }
+
+# require_single_line NAME...: die if any named variable holds a control character (line feed,
+# carriage return, tab, ...). Used for credentials that end up on one curl config line or in
+# one HTTP header, where a control character would change what is sent. The message names the
+# variable and never its value.
+require_single_line() {
+  local _rsl_n
+  for _rsl_n in "$@"; do
+    if [[ ${!_rsl_n-} == *[[:cntrl:]]* ]]; then
+      die "$_rsl_n contains a control character (line feed, carriage return, tab or similar); set it to a single line"
+    fi
+  done
+}
