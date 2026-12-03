@@ -257,11 +257,12 @@ The separate-runner topology behind the $27 and $57 figures was not built or tes
 
 ### Known defects, open as of 2026-11-28
 
-Found by the same reviews and not fixed yet. The full list of open work is in [TODO.md](TODO.md).
+Found by the same reviews. The full list of open work is in [TODO.md](TODO.md).
 
 | Defect | Effect |
 |---|---|
-| `verify-heads.sh`: `--status-file=PATH` written as one word | It is rejected as an unknown argument and an existing status file is not replaced. Only the two-word form `--status-file PATH` is recognised |
+| `verify-heads.sh`: `--status-file=PATH` written as one word | Fixed in the source tree on 2026-12-03 (see [Checked, 2026-12-03](#checked-2026-12-03-one-word-options-and-a-dash-leading-status-path)). It was rejected as an unknown argument and an existing status file was not replaced |
+| `verify-heads.sh`: a status path that starts with a dash | Fixed in the source tree on 2026-12-03 (same section). `mktemp` and `mv` read the path as an option, so the file could not be written |
 
 ### Checked, 2026-11-29
 
@@ -297,6 +298,17 @@ Both scripts now refuse a `GITHUB_TOKEN`, `FORGE_TOKEN` or `FORGE_USER` that con
 | New tests, both suites | In each suite, a token ending in a line feed, a token holding a line feed followed by a `url = "..."` line that points at a local listener, a carriage return and a tab, for each of the three variables: exit 1, the message names the variable, the token text is in neither stdout nor stderr, no `curl` or `git` was started (PATH shims record every call), and the listener counted 0 hits. In the heads suite the status file holds the failure line and an earlier success line is gone. A third case in each suite runs the new script beside a `lib.sh` cut before the new function and expects the guard's message. The earlier odd-token cases (quote, backslash, space, leading dash) are unchanged and still authenticate |
 | shellcheck, `bash -n`, no-secrets tripwire | shellcheck 0.11.0 (container) over `scripts/*.sh`, `cloud-init/bootstrap.sh` and `tests/*.sh`: no findings. `bash -n` on every script and test: clean. `scripts/check-no-secrets.sh`: PASS |
 | Not checked | Other control characters than line feed, carriage return and tab were not tried one by one; the test relies on the shell's `[[:cntrl:]]` class. A non-ASCII token was not tried |
+
+### Checked, 2026-12-03: one-word options and a dash-leading status path
+
+`verify-heads.sh` now accepts every option that takes a value in one word as well as two: `--status-file=PATH`, `--github=ORG`, `--forge-url=URL` and `--forge-owner=NAME`. The one-word form is split into two words before the early scan for `--status-file`, so `--status-file=PATH` writes the summary and, on a run that fails, replaces an earlier success line just as `--status-file PATH` does. A `--status-file` with no value, an empty value or a value that starts with `--` is refused (exit 1) with a message, and no file is written for it. A status path that starts with `-` is written as `./PATH`; absolute paths and paths with spaces are used as given. The two-word forms, the exit codes, the summary and failure lines, the mode and the atomic rename are unchanged, and `lib.sh` is not touched, so a redeploy is this one file. `mirror-from-github.sh` still takes only the two-word form (in [TODO.md](TODO.md)). The copy that runs our nightly does not have this change until it is redeployed. Nothing here was run against github.com or a real forge.
+
+| Checked | How |
+|---|---|
+| Both suites after the change | From a `git archive` of the branch extracted onto WSL's native filesystem, run as root against a throwaway Forgejo 15.0.12 container (SQLite) from the pinned image, a stubbed GitHub API and local file origins: `tests/verify-heads.test.sh` 267 passed, 0 failed (51 new); `tests/mirror-from-github.test.sh` 198 passed, 0 failed (unchanged). Every earlier assertion is unchanged and still passes |
+| The new assertions fail on the old script | The new test file run against the previous `verify-heads.sh` (main `8e5cd64`): 239 passed, 28 failed, all of them in the new cases |
+| New tests | `--status-file=PATH` on success (summary, mode 644, no temp file) and on a bad GitHub token (the old success line replaced); `--github=`, `--forge-url=` (with a trailing slash), `--forge-owner=` and `--status-file=` together with no two-word option; a value holding `=`; `--statsu-file=x --status-file P` (exit 1, P holds the failure line, no file `x`); `--status-file ""`, `--status-file=`, a trailing bare `--status-file`, `--status-file --user` and `--status-file=--user` (exit 1, a message, no file created in the working directory); a trailing bare `--github`; `--status-file -status` from a scratch directory, on success and on a bad GitHub token (`./-status` written, no temp file left), and `--status-file=-status2`; a path with a space |
+| shellcheck, `bash -n`, no-secrets tripwire | shellcheck 0.11.0 (container) over `scripts/*.sh`, `cloud-init/bootstrap.sh` and `tests/*.sh`: no findings. `bash -n` on the changed script and test: clean. `scripts/check-no-secrets.sh`: PASS |
 
 ### Not checked
 

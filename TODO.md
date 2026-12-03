@@ -10,10 +10,9 @@ The first nightly run of `verify-heads.sh` and of the real mirror with the token
 
 ## Known defects
 
-- [ ] `verify-heads.sh`: `--status-file=PATH` (one word) is rejected as an unknown argument and an existing status file is not replaced. Only `--status-file PATH` is recognised.
-- [ ] `verify-heads.sh`: a status path that starts with a dash cannot be written, because `mktemp` and `mv` are called without `--`.
 - [ ] `verify-heads.sh`: after SIGTERM or SIGHUP sent to the process group during a git call, a `timeout` or `git` child can outlive the script until git's own limit ends it (up to 120 s).
 - [ ] `verify-heads.sh`: a signal that lands in the one-command window while the finished summary is renamed into place turns a real success into a failure line. It errs on the safe side.
+- [ ] `mirror-from-github.sh`: its value options are recognised only in the two-word form (`--owner-type user`, not `--owner-type=user`); a one-word form is rejected as an unknown argument. `verify-heads.sh` accepts both since 2026-12-03.
 
 ## Tests
 
