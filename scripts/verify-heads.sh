@@ -18,7 +18,11 @@
 #   --forge-owner NAME  forge organisation/user to compare against (default: same as --github)
 #   --include-archived  also compare archived repositories
 #   --status-file PATH  write the final line to PATH (atomically: temp file, then rename;
-#                       mode 0644 so a reader under another user can open it)
+#                       mode 0644 so a reader under another user can open it). PATH must not
+#                       be empty or start with `--`; a PATH that starts with `-` is written as
+#                       ./PATH, relative to the current directory
+# Each option that takes a value also accepts it in one word: --status-file=PATH,
+# --github=ORG, --forge-url=URL, --forge-owner=NAME.
 #
 # For each repository, `git ls-remote` on both sides over refs/heads/* and refs/tags/*
 # (HEAD, refs/pull/* and peeled ^{} entries are ignored). Each repository is one of:
@@ -46,8 +50,9 @@
 # not, may leave the previous line in place: SIGKILL, a power cut or a crashed host cannot be
 # caught; USR1 (exit 138) and ALRM (exit 142) were seen to leave it; QUIT is ignored. A reader
 # must therefore also check that the line starts with `summary: listed=` and that `at=` is
-# fresh. --status-file is recognised only in its two-word form (--status-file PATH), not as
-# --status-file=PATH.
+# fresh. --status-file=PATH is found as early as --status-file PATH. A --status-file with no
+# value, an empty value or a value that starts with `--` is refused (exit 1) and names no file,
+# so no file is written after it.
 # When a signal takes effect (the status file is correct in every case below): bash runs its
 # trap only after the command in progress returns. Sent to the script alone, that is the end
 # of the current repository's check, at most about 60 s (forge lookup) + 120 s (GitHub git)
@@ -72,9 +77,11 @@ GITHUB_GIT_BASE=${GITHUB_GIT_BASE:-https://github.com}
 STATUS_DONE=0 FAIL_REASON=aborted
 now_utc() { date -u +%Y-%m-%dT%H:%M:%SZ; }
 write_status() { # write_status LINE
-  local tmp
-  tmp=$(mktemp "$STATUS_FILE.XXXXXX") || return 1
-  { printf '%s\n' "$1" >"$tmp" && chmod 0644 "$tmp" && mv -f "$tmp" "$STATUS_FILE"; } || { rm -f "$tmp"; return 1; }
+  local tmp path=$STATUS_FILE
+  # mktemp, chmod and mv would read a leading dash as an option
+  case $path in -*) path=./$path ;; esac
+  tmp=$(mktemp "$path.XXXXXX") || return 1
+  { printf '%s\n' "$1" >"$tmp" && chmod 0644 "$tmp" && mv -f "$tmp" "$path"; } || { rm -f "$tmp"; return 1; }
 }
 # bash runs the EXIT trap on a fatal signal with $? still holding the last command's status
 # (often 0), so each catchable signal is turned into an explicit exit with the usual 128+N code.
@@ -90,19 +97,37 @@ trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 141' PIPE
 trap 'exit 143' TERM
+# Split --name=value into two words for the options that take a value, before anything reads
+# the arguments. The word after a two-word value option is a value and is passed on as it is.
+args=() is_value=0
+for a in "$@"; do
+  if [ "$is_value" = 1 ]; then args+=("$a"); is_value=0; continue; fi
+  case $a in
+    --github=*|--forge-url=*|--forge-owner=*|--status-file=*) args+=("${a%%=*}" "${a#*=}") ;;
+    --github|--forge-url|--forge-owner|--status-file) args+=("$a"); is_value=1 ;;
+    *) args+=("$a") ;;
+  esac
+done
+set -- ${args[@]+"${args[@]}"}
+unset args is_value a
+# a usable --status-file value: not empty, and not the next option
+status_value_ok() { [ -n "$1" ] && [ "${1#--}" = "$1" ]; }
 # Find --status-file before anything is parsed, so even a misspelt option or a missing value
-# replaces the file.
+# replaces the file. A value that is not usable names no file.
 for ((i = 1; i < $#; i++)); do
-  if [ "${!i}" = --status-file ]; then j=$((i + 1)); STATUS_FILE=${!j}; fi
+  if [ "${!i}" = --status-file ]; then j=$((i + 1)); ! status_value_ok "${!j}" || STATUS_FILE=${!j}; fi
 done
 while [ $# -gt 0 ]; do
+  case $1 in
+    --github|--forge-url|--forge-owner|--status-file) [ $# -ge 2 ] || die "$1 needs a value" ;;
+  esac
   case $1 in
     --github) GH_OWNER=$2; shift 2 ;;
     --forge-url) FORGE_URL=${2%/}; shift 2 ;;
     --forge-owner) FORGE_OWNER=$2; shift 2 ;;
     --user) GH_IS_USER=1; shift ;;
     --include-archived) ARCHIVED=1; shift ;;
-    --status-file) STATUS_FILE=$2; shift 2 ;;
+    --status-file) status_value_ok "$2" || die "--status-file needs a path (not empty, not starting with --)"; STATUS_FILE=$2; shift 2 ;;
     -h|--help) awk 'NR > 1 { if (/^#/) print; else exit }' "$0"; exit 0 ;;
     *) die "unknown argument: $1" ;;
   esac

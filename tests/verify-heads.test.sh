@@ -286,6 +286,81 @@ for argv in "--status-file $T/status8 --bogus" "--bogus --status-file $T/status8
   expect_match "unknown option ($argv): status file holds the failure line" '^summary: failed reason=aborted at=' "$(cat "$T/status8")"
 done
 
+# D4. --name=value is the same as --name value for every option that takes a value
+run_in() { # run_in DIR ARGS...: like run, but from DIR and with only the given arguments
+  local d=$1; shift
+  RC=0; OUT=$(cd "$d" && bash "$SUT" "$@" 2>"$T/err") || RC=$?; ERR=$(cat "$T/err")
+}
+set_list alpha arch:archived
+run --status-file="$T/status-eq"
+expect_eq "--status-file=PATH: exit 0" 0 "$RC"
+expect_eq "--status-file=PATH: summary" "$SUMMARY_EQUAL" "$(strip_at "$OUT")"
+expect_same_nonempty "--status-file=PATH: status file equals the printed summary" "$OUT" "$(cat "$T/status-eq" 2>/dev/null)"
+expect_eq "--status-file=PATH: status file is mode 644" 644 "$(stat -c %a "$T/status-eq")"
+expect_eq "--status-file=PATH: no temp file left" 1 "$(find "$T" -maxdepth 1 -name 'status-eq*' | wc -l)"
+printf '%s\n' "$SUMMARY_EQUAL at=2000-01-01T00:00:00Z" >"$T/status-eq"
+GITHUB_TOKEN=wrong run --status-file="$T/status-eq"
+expect_eq "--status-file=PATH, bad GitHub token: exit 1" 1 "$RC"
+expect_match "--status-file=PATH, bad GitHub token: the old success line is replaced by the failure line" '^summary: failed reason=repository_list_unreadable at=[0-9]{4}-' "$(cat "$T/status-eq")"
+expect_eq "--status-file=PATH, bad GitHub token: one line" 1 "$(wc -l <"$T/status-eq")"
+# every value option in one word, with no two-word option on the command line at all
+set_list zeta
+RC=0; OUT=$(bash "$SUT" --github=acme --forge-url="$FORGE/" --forge-owner=forgeco --status-file="$T/status-oneword" 2>"$T/err") || RC=$?; ERR=$(cat "$T/err")
+expect_eq "--github= --forge-url= --forge-owner= --status-file=: exit 0" 0 "$RC"
+expect_eq "one-word options: zeta matches under the other owner" "summary: listed=1 match=1 diff=0 error=0 absent_on_forge=0 skipped_archived=0" "$(strip_at "$OUT")"
+expect_same_nonempty "one-word options: status file equals the printed summary" "$OUT" "$(cat "$T/status-oneword" 2>/dev/null)"
+# a value that itself holds '=' keeps everything after the first '='
+mkdir -p "$T/eqdir"
+set_list alpha
+run_in "$T/eqdir" --github acme --forge-url "$FORGE" --status-file=a=b
+expect_eq "--status-file=a=b: exit 0" 0 "$RC"
+expect_match "--status-file=a=b: the file a=b holds the summary" '^summary: listed=1 match=1 ' "$(cat "$T/eqdir/a=b" 2>/dev/null)"
+# a misspelt one-word option fails the run, and the real --status-file still gets the failure line
+mkdir -p "$T/misspelt"
+printf '%s\n' "$SUMMARY_EQUAL at=2000-01-01T00:00:00Z" >"$T/misspelt/P"
+run_in "$T/misspelt" --github acme --forge-url "$FORGE" --statsu-file=x --status-file P
+expect_eq "--statsu-file=x --status-file P: exit 1" 1 "$RC"
+expect_has "--statsu-file=x: named as unknown" "unknown argument: --statsu-file=x" "$ERR"
+expect_match "--statsu-file=x --status-file P: P holds the failure line" '^summary: failed reason=aborted at=' "$(cat "$T/misspelt/P")"
+expect_eq "--statsu-file=x: no file x was created" "P" "$(ls -A "$T/misspelt")"
+# a missing or empty value is refused, and no file is created for it
+for argv in 'empty:--status-file:' 'empty-eq:--status-file=' 'trailing:--status-file' 'next-option:--status-file:--user' 'next-option-eq:--status-file=--user'; do
+  label=${argv%%:*}; rest=${argv#*:}
+  d="$T/novalue-$label"; mkdir -p "$d"
+  IFS=: read -r -a extra <<<"$rest"
+  [ "$rest" != --status-file: ] || extra=(--status-file "")
+  run_in "$d" --github acme --forge-url "$FORGE" "${extra[@]}"
+  expect_eq "--status-file without a usable value ($label): exit 1" 1 "$RC"
+  expect_match "--status-file without a usable value ($label): says it needs a value" '--status-file needs a (value|path)' "$ERR"
+  expect_lacks "--status-file without a usable value ($label): no summary line" "summary:" "$OUT$ERR"
+  expect_eq "--status-file without a usable value ($label): no file created" "" "$(ls -A "$d")"
+done
+# the other value options also refuse a missing value with a message, not a shell error
+run_in "$T" --forge-url "$FORGE" --github
+expect_eq "trailing --github: exit 1" 1 "$RC"
+expect_has "trailing --github: says it needs a value" "--github needs a value" "$ERR"
+
+# D5. a status path that starts with a dash is written as ./PATH; absolute paths and spaces unchanged
+mkdir -p "$T/dash"
+set_list alpha
+run_in "$T/dash" --github acme --forge-url "$FORGE" --status-file -status
+expect_eq "--status-file -status: exit 0" 0 "$RC"
+expect_same_nonempty "--status-file -status: ./-status equals the printed summary" "$OUT" "$(cat "$T/dash/-status" 2>/dev/null)"
+expect_eq "--status-file -status: mode 644" 644 "$(stat -c %a -- "$T/dash/-status")"
+expect_eq "--status-file -status: only ./-status in the directory (no temp file)" "-status" "$(ls -A "$T/dash")"
+GITHUB_TOKEN=wrong run_in "$T/dash" --github acme --forge-url "$FORGE" --status-file -status
+expect_eq "--status-file -status, bad GitHub token: exit 1" 1 "$RC"
+expect_match "--status-file -status, bad GitHub token: ./-status holds the failure line" '^summary: failed reason=repository_list_unreadable at=' "$(cat "$T/dash/-status")"
+expect_eq "--status-file -status, bad GitHub token: no temp file left" "-status" "$(ls -A "$T/dash")"
+run_in "$T/dash" --github acme --forge-url "$FORGE" --status-file=-status2
+expect_eq "--status-file=-status2: exit 0" 0 "$RC"
+expect_match "--status-file=-status2: ./-status2 holds the summary" '^summary: listed=1 match=1 ' "$(cat "$T/dash/-status2" 2>/dev/null)"
+mkdir -p "$T/with space"
+run --status-file "$T/with space/status file"
+expect_eq "status path with a space: exit 0" 0 "$RC"
+expect_same_nonempty "status path with a space: file equals the printed summary" "$OUT" "$(cat "$T/with space/status file" 2>/dev/null)"
+expect_eq "status path with a space: no temp file left" 1 "$(find "$T/with space" -mindepth 1 | wc -l)"
+
 # 9. the status file with a diff
 set_list beta
 run --status-file "$T/status2"
