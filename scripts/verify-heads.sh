@@ -57,10 +57,12 @@
 # trap only after the command in progress returns. Sent to the script alone, that is the end
 # of the current repository's check, at most about 60 s (forge lookup) + 120 s (GitHub git)
 # + 120 s (forge git); a 12 s call each measured 34 s after TERM at 2 s. Sent to the whole
-# process group, as timeout(1) does, TERM and HUP act within 0.1 s, but INT does not
-# interrupt a git call: `timeout 120 git` runs git in its own process group, so INT waits for
-# that call, 18 s to 57 s measured and at most 120 s. After a group TERM or HUP during a git
-# call, a timeout/git child can outlive the script until git's own limit ends it.
+# process group, as timeout(1) does, the signal also reaches git, which runs under
+# `timeout --foreground` in the script's own group: with a git that sleeps 30 s, TERM, HUP and
+# INT each ended the script within 0.1 s and left no git process 2 s later (measured with GNU
+# timeout 9.7 and uutils timeout 0.10.0). A signal that arrives while the summary is being
+# written is held until the file is in place: TERM during the rename left this run's success
+# line in the file and exited 143.
 # Exit codes: 0 diff=0 and error=0, 1 any error (or the repository list could not be read),
 # 3 no error but at least one diff. absent_on_forge alone does not change the exit code.
 set -Eeuo pipefail
@@ -152,11 +154,13 @@ FG_AUTH="AUTHORIZATION: basic $(b64 "$FORGE_USER:$FORGE_TOKEN")"
 # total, a git transfer that moves under 1000 bytes/s for 60 s is abandoned, and no single
 # `git ls-remote` runs longer than 120 s.
 # git_as KIND ARGS...: run git with an http.extraheader supplied through the environment.
+# --foreground keeps git in the script's process group, so a signal sent to the group reaches
+# git too; without it timeout(1) moves git into a group of its own, out of reach.
 git_as() {
   local kind=$1 hdr; shift
   if [ "$kind" = gh ]; then hdr=$GH_AUTH; else hdr=$FG_AUTH; fi
   GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.extraheader GIT_CONFIG_VALUE_0=$hdr GIT_TERMINAL_PROMPT=0 \
-    GIT_HTTP_LOW_SPEED_LIMIT=1000 GIT_HTTP_LOW_SPEED_TIME=60 timeout 120 git "$@"
+    GIT_HTTP_LOW_SPEED_LIMIT=1000 GIT_HTTP_LOW_SPEED_TIME=60 timeout --foreground 120 git "$@"
 }
 # curl_h HEADER ARGS...: curl with one request header. The header (which holds a token) goes
 # in on stdin as a curl config line, so it never appears in the argument list or in `ps`.
@@ -234,9 +238,18 @@ printf '%s\n' "$summary"
 [ "$absent" -eq 0 ] || log INFO "absent on the forge: ${absents[*]}" >&2
 [ "$diff" -eq 0 ] || log ERROR "repositories with differing heads: ${diffs[*]}" >&2
 [ "$error" -eq 0 ] || log ERROR "repositories that could not be checked: ${errors[*]}" >&2
+# From here a signal is only recorded: one that arrived between the rename and STATUS_DONE=1
+# would make on_exit replace this run's success line with a failure line. It takes effect
+# (exit 128+N) once the summary is in place, or replaces it if the write did not complete.
+SIG_RC=0
+trap 'SIG_RC=129' HUP
+trap 'SIG_RC=130' INT
+trap 'SIG_RC=141' PIPE
+trap 'SIG_RC=143' TERM
 if [ -n "$STATUS_FILE" ]; then
-  write_status "$summary" || die "could not write $STATUS_FILE"
+  write_status "$summary" || { [ "$SIG_RC" = 0 ] || exit "$SIG_RC"; die "could not write $STATUS_FILE"; }
 fi
 STATUS_DONE=1
+[ "$SIG_RC" = 0 ] || exit "$SIG_RC"
 [ "$error" -eq 0 ] || exit 1
 [ "$diff" -eq 0 ] || exit 3

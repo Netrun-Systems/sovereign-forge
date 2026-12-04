@@ -500,6 +500,74 @@ for pair in TERM:143 INT:130 HUP:129; do
   expect_eq "SIG$sig: no temp file left next to the status file" 0 "$(find "$T" -maxdepth 1 -name 'status9.*' | wc -l)"
 done
 echo ok >"$T/stub/mode"
+
+# D6/D7 driver: wait for FLAG, send SIG to the process group ("group") or to the script alone
+# ("pid"), then print the exit code, whether the PID recorded in PIDFILE ("-" for none) is
+# still running 2 s after the signal, and the seconds from the signal to the script's exit.
+cat >"$T/sig2.py" <<'PY'
+import os, signal, subprocess, sys, time
+name, target, flag, pidfile, cmd = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5:]
+p = subprocess.Popen(cmd, start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                     preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))
+for _ in range(300):
+    if os.path.exists(flag) and open(flag).read().endswith("\n"): break
+    time.sleep(0.1)
+pid = int(open(pidfile).read()) if pidfile != "-" and os.path.exists(pidfile) else None
+def alive(n):  # a zombie has already exited
+    try: return open("/proc/%d/stat" % n).read().rsplit(")", 1)[1].split()[0] != "Z"
+    except (FileNotFoundError, ProcessLookupError): return False
+sig = getattr(signal, "SIG" + name)
+t0 = time.monotonic()
+if target == "group": os.killpg(p.pid, sig)
+else: os.kill(p.pid, sig)
+state = "none"
+if pid is not None:  # judged 2 s after the signal, whether or not the script has exited by then
+    while alive(pid) and time.monotonic() - t0 < 2: time.sleep(0.05)
+    state = "alive" if alive(pid) else "gone"
+rc = p.wait(timeout=60)
+took = time.monotonic() - t0
+if pid is not None and alive(pid): os.kill(pid, signal.SIGKILL)  # do not leak it into the rest of the suite
+print(rc, state, "%.2f" % took)
+PY
+
+# D6. a signal sent to the process group during a git call reaches git: the git shim records
+#     its PID and sleeps 30 s; it must be gone within 2 s of TERM, HUP or INT.
+mkdir -p "$T/gitshim"
+printf '#!/bin/sh\nprintf "%%s\\n" "$$" >"%s/pid"\nexec sleep 30\n' "$T/gitshim" >"$T/gitshim/git"
+chmod +x "$T/gitshim/git"
+set_list alpha
+for pair in TERM:143 HUP:129 INT:130; do
+  sig=${pair%%:*}; want=${pair##*:}
+  rm -f "$T/gitshim/pid"; printf '%s\n' "$SUMMARY_EQUAL at=2000-01-01T00:00:00Z" >"$T/status12"
+  read -r got state took < <(PATH="$T/gitshim:$PATH" python3 "$T/sig2.py" "$sig" group "$T/gitshim/pid" "$T/gitshim/pid" \
+    bash "$SUT" --github acme --forge-url "$FORGE" --status-file "$T/status12")
+  [ -z "${VH_DEBUG:-}" ] || printf '[D6 SIG%s rc=%s git=%s exit after %ss]\n' "$sig" "$got" "$state" "$took"
+  expect_eq "SIG$sig to the group during git: exit $want" "$want" "$got"
+  expect_eq "SIG$sig to the group during git: the git child is gone within 2 s" gone "$state"
+  expect_eq "SIG$sig to the group during git: the script exits within 2 s" yes "$(awk -v t="$took" 'BEGIN { print (t < 2 ? "yes" : "no, " t " s") }')"
+  expect_match "SIG$sig during git: the status file holds the failure line" '^summary: failed reason=aborted at=[0-9]{4}-' "$(cat "$T/status12")"
+  expect_eq "SIG$sig during git: no temp file left next to the status file" 0 "$(find "$T" -maxdepth 1 -name 'status12.*' | wc -l)"
+done
+
+# D7. a signal while the summary is being renamed into place: the run finished, so the file
+#     keeps this run's success line, and the signal still sets the exit code. The mv shim
+#     sleeps 2 s, and TERM is sent to the script alone during that sleep.
+mkdir -p "$T/mvshim"
+printf '#!/bin/sh\necho 1 >"%s/inmv"\nsleep 2\nexec %s "$@"\n' "$T/mvshim" "$(command -v mv)" >"$T/mvshim/mv"
+chmod +x "$T/mvshim/mv"
+set_list alpha
+rm -f "$T/mvshim/inmv"; printf '%s\n' "$SUMMARY_EQUAL at=2000-01-01T00:00:00Z" >"$T/status11"
+START=$(date -u +%s)
+read -r got state took < <(PATH="$T/mvshim:$PATH" python3 "$T/sig2.py" TERM pid "$T/mvshim/inmv" - \
+  bash "$SUT" --github acme --forge-url "$FORGE" --status-file "$T/status11")
+[ -z "${VH_DEBUG:-}" ] || printf '[D7 rc=%s exit after %ss]\n' "$got" "$took"
+expect_eq "SIGTERM during the rename: the mv shim ran" 1 "$(cat "$T/mvshim/inmv" 2>/dev/null)"
+expect_eq "SIGTERM during the rename: exit 143" 143 "$got"
+S11=$(cat "$T/status11")
+expect_match "SIGTERM during the rename: the status file holds the success line" '^summary: listed=1 match=1 diff=0 error=0 absent_on_forge=0 skipped_archived=0 at=' "$S11"
+AT11=$(sed -n 's/.* at=\([^ ]*\)$/\1/p' <<<"$S11")
+expect_eq "SIGTERM during the rename: at= is from this run" fresh "$([ -n "$AT11" ] && [ "$(date -u -d "$AT11" +%s)" -ge "$START" ] && echo fresh || echo "stale:$AT11")"
+expect_eq "SIGTERM during the rename: no temp file left next to the status file" 0 "$(find "$T" -maxdepth 1 -name 'status11.*' | wc -l)"
 # stdout closed before the script writes (SIGPIPE, exit 141)
 set_list alpha
 printf '%s\n' "$SUMMARY_EQUAL at=2000-01-01T00:00:00Z" >"$T/status10"
