@@ -1,6 +1,6 @@
 # TODO
 
-Open work on the kit, as of 2026-12-08 (the Tests section was last edited on 2026-12-16). Work that is finished and verified is recorded in the README's [Verification status](README.md#verification-status), not here. Nothing in this file is a secret, and it names no host, repository or person.
+Open work on the kit, as of 2026-12-08 (the Tests section was last edited on 2026-12-16; the assertion counts quoted in it are older and were not re-measured). Work that is finished and verified is recorded in the README's [Verification status](README.md#verification-status), not here. Nothing in this file is a secret, and it names no host, repository or person.
 
 ## Verify on the next real run
 
