@@ -407,5 +407,264 @@ expect_has "half-deploy: the message says lib.sh is older" "lib.sh is older than
 expect_lacks "half-deploy: the message names no host" "127.0.0.1" "$OUT"
 expect_eq "half-deploy: no curl or git was started" none "$([ -z "$(argv_since "$mark")" ] && echo none || echo started)"
 
+# ---- the safety contract ---------------------------------------------------------------
+# What the script header and diverged_refs() promise about work that exists only on the forge.
+# Fixtures are built directly with git and the API, not by an earlier run of the script.
+MARK8=$(wc -l <"$T/shim/argv.log")
+expect_same() { # expect_same LABEL A B: equal, and not both empty (an unreadable repository is not a pass)
+  if [ -z "$2" ]; then bad "$1 (nothing to compare: empty)"; else expect_eq "$1" "$2" "$3"; fi
+}
+raw_refs() { fgit ls-remote "$FORGE/$1.git" 2>/dev/null | LC_ALL=C sort || true; }   # OWNER/NAME; every ref, refs/pull too
+branches_tags() { grep -E '^refs/(heads|tags)/' | grep -vF '^{}' || true; }
+on_forge() { raw_refs "$1" | awk '{print $2, $1}' | branches_tags | LC_ALL=C sort; }
+on_github() { gh_refs "$1" | branches_tags; }
+s12() { git -C "$GHDIR/$1.git" rev-parse "$2" | cut -c1-12; }
+w12() { git -C "$T/w-$1" rev-parse HEAD | cut -c1-12; }
+commit() { $G -C "$T/w-$1" commit -q --allow-empty -m "$2"; }   # commit NAME MESSAGE, in the work tree only
+to_github() { local n=$1; shift; git -C "$T/w-$n" push -q "$GHDIR/$n.git" "$@"; }
+to_forge() { local n=$1; shift; fgit -C "$T/w-$n" push -q "$FORGE/acme/$n.git" "$@" 2>/dev/null; }
+synced() { mkorigin "$1"; forge_create "$1"; to_forge "$1" main dev v1; }
+api_code() { curl -sS -o /dev/null -w '%{http_code}' -H "Authorization: token $GOOD_FORGE_TOKEN" "$FORGE/api/v1$1"; }
+seg_run() { # seg_run LABEL ARGS...: run, and set SEG to the argv lines of this run alone
+  local mark; mark=$(wc -l <"$T/shim/argv.log")
+  run "$@"
+  SEG=$(argv_since "$mark")
+}
+no_writes() { # no_writes LABEL: the run in SEG sent nothing that could change the forge
+  expect_lacks "$1: nothing was pushed" "push" "$SEG"
+  expect_eq "$1: no API request other than GET" 0 "$(grep -cE -- '-X (POST|PUT|PATCH|DELETE)' <<<"$SEG" || true)"
+}
+refused_case() { # refused_case LABEL REPO REASONS ARGS...: REASONS = every refusal line, exactly
+  local label=$1 repo=$2 reasons=$3 before; shift 3
+  set_list "$repo"; before=$(raw_refs "acme/$repo")
+  seg_run "$label" "$@"
+  expect_eq "$label: exit 3" 3 "$RC"
+  expect_eq "$label: exactly these refs and reasons are named" "$reasons" "$(sed -n "s/^.* REFUSED $repo: //p" <<<"$OUT")"
+  expect_has "$label: summary" "mirrored=0 skipped_archived=0 not_on_forge=0 refused=1 failed=0" "$OUT"
+  expect_lacks "$label: nothing was pushed" "push" "$SEG"
+  expect_same "$label: every ref on the forge is unchanged" "$before" "$(raw_refs "acme/$repo")"
+}
+
+# 8. what is refused, and the exact reason
+synced r-only; commit r-only forge-work; git -C "$T/w-r-only" tag forge-tag
+to_forge r-only HEAD:refs/heads/forge-branch forge-tag
+refused_case only-on-forge r-only "refs/heads/forge-branch only-on-forge $(w12 r-only)
+refs/tags/forge-tag only-on-forge $(w12 r-only)"
+
+synced r-shared; commit r-shared forge-work; to_forge r-shared main   # both sides have main; only the forge has this commit
+refused_case forge-commit-on-shared-branch r-shared "refs/heads/main forge-commit-unknown-to-github $(w12 r-shared)"
+
+# GitHub history rewritten by a forced push. A fresh clone never sees the old commit; a kept
+# working mirror still holds it and can compare, so the same event has two reasons.
+mkorigin r-rewrite; commit r-rewrite three; to_github r-rewrite main
+forge_create r-rewrite; to_forge r-rewrite main dev v1
+set_list r-rewrite
+run rewrite-kept-mirror
+expect_eq "before the rewrite: exit 0" 0 "$RC"
+OLD=$(s12 r-rewrite main)
+git -C "$T/w-r-rewrite" reset -q --hard HEAD~1; commit r-rewrite three-again; to_github r-rewrite +main
+refused_case rewrite-fresh-clone r-rewrite "refs/heads/main forge-commit-unknown-to-github $OLD"
+refused_case rewrite-kept-mirror r-rewrite "refs/heads/main forge-$OLD-not-ancestor-of-github-$(s12 r-rewrite main)"
+
+synced r-tag; OLD=$(s12 r-tag v1)
+git -C "$GHDIR/r-tag.git" update-ref refs/tags/v1 "$(git -C "$GHDIR/r-tag.git" rev-parse main~1)"
+refused_case tag-moved-back r-tag "refs/tags/v1 forge-$OLD-not-ancestor-of-github-$(s12 r-tag v1)"
+
+# GitHub's tags point at a blob and at a tree where the forge has a commit
+synced r-object; git -C "$T/w-r-object" tag v2; to_forge r-object v2
+git -C "$GHDIR/r-object.git" update-ref refs/tags/v1 "$(git -C "$GHDIR/r-object.git" hash-object -w --stdin <<<blob)"
+git -C "$GHDIR/r-object.git" update-ref refs/tags/v2 "$(git -C "$GHDIR/r-object.git" mktree </dev/null)"
+refused_case tag-not-a-commit r-object "refs/tags/v1 github-not-a-commit $(s12 r-object v1)
+refs/tags/v2 github-not-a-commit $(s12 r-object v2)"
+
+# 9. what is not refused: GitHub simply ahead, with an annotated tag on both sides
+synced ff; $G -C "$T/w-ff" tag -a -m annotated v2; to_github ff v2; to_forge ff v2
+commit ff three; to_github ff main
+BEFORE=$(on_forge acme/ff); set_list ff
+run fast-forward
+expect_eq "fast-forward: exit 0" 0 "$RC"
+expect_has "fast-forward: summary" "mirrored=1 skipped_archived=0 not_on_forge=0 refused=0 failed=0" "$OUT"
+expect_lacks "fast-forward: the forge was behind before the run" "$(s12 ff main)" "$BEFORE"
+expect_same "fast-forward: the forge now equals GitHub" "$(on_github ff)" "$(on_forge acme/ff)"
+
+# a tag that moves forward to a descendant loses no commit, and the script allows it
+mkorigin tagfwd; git -C "$T/w-tagfwd" tag -f v1 main~1 >/dev/null
+forge_create tagfwd; to_forge tagfwd main dev v1   # the forge's v1 is one commit behind GitHub's
+BEFORE=$(on_forge acme/tagfwd); set_list tagfwd
+run tag-forward
+expect_eq "tag moved forward: exit 0" 0 "$RC"
+expect_has "tag moved forward: the forge's tag was behind" "refs/tags/v1 $(s12 tagfwd main~1)" "$BEFORE"
+expect_has "tag moved forward: the forge's tag followed" "refs/tags/v1 $(s12 tagfwd main)" "$(on_forge acme/tagfwd)"
+
+# 10. refs/pull: the forge's own are ignored and kept, GitHub's are not pushed
+synced pulls; commit pulls feature; to_github pulls HEAD:refs/heads/feat; to_forge pulls HEAD:refs/heads/feat
+for _ in $(seq 1 60); do   # the forge registers a pushed branch a moment later and refuses the request until then
+  api -X POST "$FORGE/api/v1/repos/acme/pulls/pulls" -d '{"title":"t","head":"feat","base":"main"}' >/dev/null
+  BEFORE=$(raw_refs acme/pulls | grep refs/pull/ || true); [ -z "$BEFORE" ] || break; sleep 0.5
+done
+git -C "$T/w-pulls" reset -q --hard HEAD~1; commit pulls github-pr; to_github pulls HEAD:refs/pull/7/head
+git -C "$T/w-pulls" reset -q --hard HEAD~1; commit pulls three; to_github pulls main
+set_list pulls
+run pull-refs
+expect_eq "refs/pull: the forge's own pull request is no reason to refuse (exit 0)" 0 "$RC"
+expect_same "refs/pull: branches and tags equal GitHub's" "$(on_github pulls)" "$(on_forge acme/pulls)"
+expect_has "refs/pull: the forge had a pull-request ref before the run" "refs/pull/1/head" "$BEFORE"
+expect_same "refs/pull: the forge keeps its own and gains none from GitHub" "$BEFORE" "$(raw_refs acme/pulls | grep refs/pull/ || true)"
+
+# 11. exit codes of mixed runs: a refusal does not stop the others, and a failure outranks a refusal
+synced after; commit after three; to_github after main
+set_list r-shared after
+run refused-then-ok
+expect_eq "one refused, one mirrored: exit 3" 3 "$RC"
+expect_has "one refused, one mirrored: summary" "listed=2 mirrored=1 skipped_archived=0 not_on_forge=0 refused=1 failed=0" "$OUT"
+expect_same "one refused, one mirrored: the second repository is up to date" "$(on_github after)" "$(on_forge acme/after)"
+forge_create no-origin   # on the forge but not on GitHub's side: the clone fails
+set_list no-origin r-shared
+run failed-and-refused
+expect_eq "one failed, one refused: exit 1" 1 "$RC"
+expect_has "one failed, one refused: summary" "mirrored=0 skipped_archived=0 not_on_forge=0 refused=1 failed=1" "$OUT"
+expect_has "one failed, one refused: the refused one is named" "refused repositories: r-shared" "$OUT"
+expect_has "one failed, one refused: the failed one is named" "failed repositories: no-origin" "$OUT"
+
+# 12. --only-existing and --dry-run create nothing, not even the organisation
+set_list alpha
+seg_run only-existing-no-org --only-existing --forge-owner absent-org
+expect_eq "--only-existing, organisation absent: exit 0" 0 "$RC"
+expect_has "--only-existing, organisation absent: summary" "mirrored=0 skipped_archived=0 not_on_forge=1 refused=0 failed=0" "$OUT"
+no_writes "--only-existing, organisation absent"
+expect_eq "--only-existing: the organisation was not created" 404 "$(api_code /orgs/absent-org)"
+set_list r-shared eps
+BEFORE=$(raw_refs acme/r-shared)
+seg_run dry-run --dry-run
+expect_eq "--dry-run: exit 0" 0 "$RC"
+expect_has "--dry-run: summary" "listed=2 mirrored=0 skipped_archived=0 not_on_forge=0 refused=0 failed=0 dry_run=1" "$OUT"
+no_writes "--dry-run"
+expect_eq "--dry-run: the missing repository was not created" 404 "$(repo_http eps)"
+seg_run dry-run-overwrite --dry-run --overwrite-forge
+expect_eq "--dry-run --overwrite-forge: exit 0" 0 "$RC"
+no_writes "--dry-run --overwrite-forge"
+expect_same "--dry-run, with and without --overwrite-forge: forge refs unchanged" "$BEFORE" "$(raw_refs acme/r-shared)"
+seg_run dry-run-no-org --dry-run --forge-owner absent-org
+expect_eq "--dry-run, organisation absent: exit 0" 0 "$RC"
+expect_has "--dry-run, organisation absent: says what it would do" "dry-run: would create forge org absent-org" "$OUT"
+no_writes "--dry-run, organisation absent"
+expect_eq "--dry-run: the organisation was not created" 404 "$(api_code /orgs/absent-org)"
+# control: without either option the organisation and the repository are created
+set_list eps
+run org-created --forge-owner absent-org
+expect_has "control, neither option: the organisation is created" "created forge org absent-org (private)" "$OUT"
+expect_eq "control, neither option: the repository is created in it" 200 "$(api_code /repos/absent-org/eps)"
+
+# 13. --overwrite-forge is the way past a refusal: forge-only refs go, rewritten history lands
+overwrite_case() { # overwrite_case REPO ARGS...
+  local n=$1 old new; shift
+  synced "$n"; commit "$n" forge-work; to_forge "$n" HEAD:refs/heads/forge-branch
+  new=$(w12 "$n") old=$(s12 "$n" main)   # dev and v1 keep the old main on GitHub, so it can be compared
+  git -C "$T/w-$n" reset -q --hard HEAD~2; commit "$n" rewritten; to_github "$n" +main
+  refused_case "$n, without the flag" "$n" "refs/heads/forge-branch only-on-forge $new
+refs/heads/main forge-$old-not-ancestor-of-github-$(s12 "$n" main)" "$@"
+  run "$n" --overwrite-forge "$@"
+  expect_eq "$n: exit 0" 0 "$RC"
+  expect_has "$n: summary" "mirrored=1 skipped_archived=0 not_on_forge=0 refused=0 failed=0" "$OUT"
+  expect_lacks "$n: the forge-only branch is gone" "forge-branch" "$(on_forge "acme/$n")"
+  expect_same "$n: the forge equals GitHub, rewritten main included" "$(on_github "$n")" "$(on_forge "acme/$n")"
+}
+overwrite_case overwrite
+overwrite_case overwrite-only-existing --only-existing
+
+# 14. a mixed-case GitHub name reaches a lowercase forge repository through a mixed-case owner
+mkorigin MixedCase; forge_create mixedcase
+set_list MixedCase
+run mixed-case --only-existing --forge-owner AcMe
+expect_eq "mixed case: exit 0" 0 "$RC"
+expect_has "mixed case: summary" "mirrored=1 skipped_archived=0 not_on_forge=0 refused=0 failed=0" "$OUT"
+expect_same "mixed case: the lowercase repository has GitHub's refs" "$(on_github MixedCase)" "$(on_forge acme/mixedcase)"
+expect_eq "mixed case: the forge keeps its own spelling" acme/mixedcase "$(api "$FORGE/api/v1/repos/AcMe/MixedCase" | jq -r .full_name)"
+
+# ---- other paths -----------------------------------------------------------------------
+# 15. --lfs, with a stand-in that records its arguments. Real git-lfs is not exercised here.
+mkdir -p "$T/lfs"
+cat >"$T/lfs/git-lfs" <<SH
+#!/bin/sh
+printf 'git-lfs-standin %s in %s\n' "\$*" "\${PWD##*/}" >>"$T/shim/argv.log"
+[ ! -e "$T/lfs/fail-\$1" ]
+SH
+chmod +x "$T/lfs/git-lfs"
+line_of() { grep -nF -- "$1" <<<"$SEG" | head -n1 | cut -d: -f1 || true; }
+synced lfs; set_list lfs
+PATH="$T/lfs:$PATH" seg_run lfs-off
+expect_eq "without --lfs: exit 0" 0 "$RC"
+expect_lacks "without --lfs: git-lfs is not called" "git-lfs-standin" "$SEG"
+commit lfs three; to_github lfs main
+PATH="$T/lfs:$PATH" seg_run lfs-on --lfs
+expect_eq "--lfs: exit 0" 0 "$RC"
+expect_has "--lfs: every object is fetched, in the mirror" "git-lfs-standin fetch --all in lfs.git" "$SEG"
+expect_has "--lfs: every object is pushed to the forge's URL" "git-lfs-standin push --all $FORGE/acme/lfs.git in lfs.git" "$SEG"
+F=$(line_of "git-lfs-standin fetch --all") P=$(line_of "push --mirror") L=$(line_of "git-lfs-standin push --all")
+expect_eq "--lfs: order is lfs fetch, push --mirror, lfs push" yes \
+  "$(if [ "${F:-0}" -gt 0 ] && [ "${P:-0}" -gt "${F:-0}" ] && [ "${L:-0}" -gt "${P:-0}" ]; then echo yes; else echo "no: $F $P $L"; fi)"
+commit lfs four; to_github lfs main
+BEFORE=$(raw_refs acme/lfs); : >"$T/lfs/fail-fetch"
+PATH="$T/lfs:$PATH" seg_run lfs-fetch-fails --lfs
+rm -f "$T/lfs/fail-fetch"
+expect_eq "--lfs, fetch fails: exit 1" 1 "$RC"
+expect_has "--lfs, fetch fails: counted as failed" "mirrored=0 skipped_archived=0 not_on_forge=0 refused=0 failed=1" "$OUT"
+expect_lacks "--lfs, fetch fails: nothing was pushed" "push" "$SEG"
+expect_same "--lfs, fetch fails: forge refs unchanged" "$BEFORE" "$(raw_refs acme/lfs)"
+: >"$T/lfs/fail-push"
+PATH="$T/lfs:$PATH" seg_run lfs-push-fails --lfs
+rm -f "$T/lfs/fail-push"
+expect_eq "--lfs, push fails: exit 1" 1 "$RC"
+expect_has "--lfs, push fails: counted as failed" "mirrored=0 skipped_archived=0 not_on_forge=0 refused=0 failed=1" "$OUT"
+
+# 16. a forge owner that is a user: POST /user/repos creates under the token's own user
+mkorigin owned; set_list owned
+seg_run user-owner --owner-type user --forge-owner "$ADMIN"
+expect_eq "user owner: exit 0" 0 "$RC"
+expect_has "user owner: created through /user/repos" "$FORGE/api/v1/user/repos" "$SEG"
+expect_lacks "user owner: no organisation is looked up or created" "/api/v1/orgs" "$SEG"
+expect_eq "user owner: the repository is private, as on GitHub" "$ADMIN/owned true" \
+  "$(api "$FORGE/api/v1/repos/$ADMIN/owned" | jq -r '"\(.full_name) \(.private)"')"
+expect_same "user owner: refs equal GitHub's" "$(on_github owned)" "$(on_forge "$ADMIN/owned")"
+
+# 17. paging: N names in pages of 100 are all listed, once each
+page_case() { # page_case N PAGES: PAGES = requests expected, the last of them for the empty page
+  local n=$1 pages=$2 want p
+  want=$(seq -f 'p%03g' 1 "$n")
+  for p in $(seq 1 $(((n + 99) / 100))); do
+    sed -n "$((p * 100 - 99)),$((p * 100))p" <<<"$want" \
+      | jq -Rnc '[inputs | {name: ., archived: false, private: true, description: "d"}]' >"$T/stub/repos-$p.json"
+  done
+  mv "$T/stub/repos-1.json" "$T/stub/repos.json"
+  seg_run "pages-$n" --dry-run
+  rm -f "$T"/stub/repos-*.json
+  expect_eq "$n repositories: exit 0" 0 "$RC"
+  expect_has "$n repositories: summary" "summary: listed=$n mirrored=0" "$OUT"
+  expect_eq "$n repositories: each name once, in order" "$want" "$(sed -n 's/^.*would mirror acme\/\([^ ]*\) -> .*$/\1/p' <<<"$OUT")"
+  expect_eq "$n repositories: pages requested" "$(seq 1 "$pages")" "$(sed -n 's/^.*[?&]page=\([0-9]*\).*$/\1/p' <<<"$SEG")"
+}
+page_case 100 2
+page_case 101 3
+page_case 250 4
+
+# 18. archived repositories are skipped unless asked for
+mkorigin arch; mkorigin live; set_list arch live
+jq -c '.[0].archived = true' "$T/stub/repos.json" >"$T/list"; mv "$T/list" "$T/stub/repos.json"
+run archived-default
+expect_eq "archived, default: exit 0" 0 "$RC"
+expect_has "archived, default: summary" "listed=2 mirrored=1 skipped_archived=1 not_on_forge=0 refused=0 failed=0" "$OUT"
+expect_eq "archived, default: not created on the forge" 404 "$(repo_http arch)"
+run archived-included --include-archived
+expect_eq "--include-archived: exit 0" 0 "$RC"
+expect_has "--include-archived: summary" "listed=2 mirrored=2 skipped_archived=0 not_on_forge=0 refused=0 failed=0" "$OUT"
+expect_same "--include-archived: refs equal GitHub's" "$(on_github arch)" "$(on_forge acme/arch)"
+
+# 19. the argv record of sections 8 to 18 holds no credential either
+ARGV3=$(argv_since "$MARK8")
+expect_lacks "sections 8-18: GitHub token is on no argument list" "$GH_TOKEN_OK" "$ARGV3"
+expect_lacks "sections 8-18: forge token is on no argument list" "$GOOD_FORGE_TOKEN" "$ARGV3"
+expect_lacks "sections 8-18: GitHub base64 credential is on no argument list" "$B64_GH" "$ARGV3"
+expect_lacks "sections 8-18: forge base64 credential is on no argument list" "$B64_FG" "$ARGV3"
+
 printf '\n%d passed, %d failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]

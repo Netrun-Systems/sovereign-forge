@@ -1,6 +1,6 @@
 # TODO
 
-Open work on the kit, as of 2026-12-08. Work that is finished and verified is recorded in the README's [Verification status](README.md#verification-status), not here. Nothing in this file is a secret, and it names no host, repository or person.
+Open work on the kit, as of 2026-12-08 (the Tests section was last edited on 2026-12-16; the assertion counts quoted in it are older and were not re-measured). Work that is finished and verified is recorded in the README's [Verification status](README.md#verification-status), not here. Nothing in this file is a secret, and it names no host, repository or person.
 
 ## Verify on the next real run
 
@@ -15,12 +15,10 @@ The first nightly run of `verify-heads.sh` and of the real mirror with the token
 
 ## Tests
 
-- [ ] The 28 assertions for the mirror safety options (README, 2026-11-25) were run from a harness that is not in this repository. Rebuild it under `tests/`, or keep the README row as a dated record. `tests/mirror-from-github.test.sh` repeats one refusal case, not the others.
-- [ ] `tests/mirror-from-github.test.sh` does not cover `--lfs`, a user-owned forge, GitHub pagination past the first page, `--include-archived`, a refused forced update or `--overwrite-forge`. All of these were compared by hand on 2026-11-28, old version against new, and were identical, but they are not in the committed test.
 - [ ] `tests/verify-heads.test.sh` has no assertion for the network timeouts, for the escaping in `curl_h`, or for the Docker volume clean-up: with each of those removed the test still gives 89 passed.
 - [ ] Real `git-lfs` has never been exercised with `--lfs`, only a stand-in that records its arguments.
 - [ ] When the script under test is replaced by `exit 0`, 6 of the 40 mirror assertions and 17 of the 89 heads assertions still pass. Each suite as a whole fails, but those assertions prove nothing on their own.
-- [ ] `.forgejo/workflows/ci.yml` and `make lint` do not run or lint anything under `tests/`. Add a `make test` target and decide whether CI runs it (it needs Docker).
+- [ ] `.forgejo/workflows/ci.yml` does not run or lint anything under `tests/`. Decide whether CI runs `make test` (it needs Docker) and whether its lint steps cover `tests/*.sh`, as `make lint` does.
 
 ## Kit gaps
 

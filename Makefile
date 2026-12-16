@@ -7,6 +7,8 @@
 #   make backup           run a backup now (FORGE_SSH=user@host for a cloud host)
 #   make restore-drill    pull the latest backup, decrypt, verify, list repositories
 #   make destroy CLOUD=aws|azure|local
+#   make test             run every tests/*.test.sh against a throwaway forge on this machine
+#                         (needs docker, git, curl, jq and python3)
 #
 # Terraform asks for confirmation before it applies unless you pass AUTO_APPROVE=1.
 
@@ -18,7 +20,7 @@ AGE_IDENTITY ?=
 BACKUP_ENV   ?= backup.env
 DRILL_TIER   ?= daily
 
-.PHONY: help aws azure local backup restore-drill destroy validate lint
+.PHONY: help aws azure local backup restore-drill destroy validate lint test
 
 help: ## Show this help
 	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  %-16s %s\n", $$1, $$2}'
@@ -48,6 +50,21 @@ validate: ## terraform fmt + validate for both clouds (no credentials needed)
 	for d in aws azure; do terraform -chdir=terraform/$$d init -backend=false -input=false >/dev/null && terraform -chdir=terraform/$$d validate || exit 1; done
 
 lint: ## bash -n, shellcheck, and the no-secrets tripwire
-	for f in scripts/*.sh cloud-init/bootstrap.sh; do bash -n "$$f" || exit 1; done
+	for f in scripts/*.sh cloud-init/bootstrap.sh tests/*.sh; do bash -n "$$f" || exit 1; done
 	./scripts/check-no-secrets.sh
-	if command -v shellcheck >/dev/null; then shellcheck -x scripts/*.sh cloud-init/bootstrap.sh; else echo "shellcheck not installed; only bash -n ran"; fi
+	if command -v shellcheck >/dev/null; then shellcheck -x scripts/*.sh cloud-init/bootstrap.sh tests/*.sh; else echo "shellcheck not installed; only bash -n ran"; fi
+
+# Every suite runs even if an earlier one fails. A suite exits 2 when it could not run at all
+# (a missing prerequisite, for example), and that counts as a failure here.
+test: ## Run every tests/*.test.sh on a throwaway forge. Needs docker, git, curl, jq, python3
+	@total=0; failed=(); \
+	for t in tests/*.test.sh; do \
+	  [ -f "$$t" ] || { echo "make test: no tests/*.test.sh found" >&2; exit 1; }; \
+	  total=$$((total + 1)); rc=0; echo "== $$t"; \
+	  bash "$$t" || rc=$$?; \
+	  case $$rc in 0) ;; 2) failed+=("$$t (could not run, exit 2)") ;; *) failed+=("$$t (exit $$rc)") ;; esac; \
+	done; \
+	if [ "$${#failed[@]}" -gt 0 ]; then \
+	  echo "make test: $${#failed[@]} of $$total suites failed:" >&2; printf '  %s\n' "$${failed[@]}" >&2; exit 1; \
+	fi; \
+	echo "make test: all $$total suites passed"
