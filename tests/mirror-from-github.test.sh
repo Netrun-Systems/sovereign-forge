@@ -666,5 +666,76 @@ expect_lacks "sections 8-18: forge token is on no argument list" "$GOOD_FORGE_TO
 expect_lacks "sections 8-18: GitHub base64 credential is on no argument list" "$B64_GH" "$ARGV3"
 expect_lacks "sections 8-18: forge base64 credential is on no argument list" "$B64_FG" "$ARGV3"
 
+# 20. one-word value options: --name=value gives the same exit code, output and forge state
+#     as --name value. Each pair runs from the same clean state (forge repo and work dir gone).
+argrun() { # argrun ARGS...: run the script with exactly these arguments; sets OUT, RC
+  # normalised, and without the forge's "remote:" hints, which Forgejo does not print every time
+  RC=0; OUT=$(cd "$T" && PATH="$T/shim:$PATH" "${TMO[@]}" bash "$SUT" "$@" 2>&1) || RC=$?
+  OUT=$(norm <<<"$OUT" | grep -v '^remote:' || true)
+}
+ow_reset() { # ow_reset OWNER: no repository ow on the forge under OWNER, and no local mirror of it
+  api -X DELETE "$FORGE/api/v1/repos/$1/ow" >/dev/null
+  rm -rf "$T/work-ow" "$T/work=ow" "$T/.work"
+  expect_eq "one-word reset: $1/ow is absent" 404 "$(api_code "/repos/$1/ow")"
+}
+pair_case() { # pair_case LABEL OWNER WANT_RC: runs A2 (two-word) and then A1 (one-word)
+  local label=$1 owner=$2 want=$3 rc2 out2 refs2
+  ow_reset "$owner"; argrun "${A2[@]}"; rc2=$RC out2=$OUT refs2=$(on_forge "$owner/ow")
+  expect_eq "$label, two-word form: exit $want" "$want" "$rc2"
+  if [ "$want" = 0 ]; then expect_same "$label, two-word form: refs equal GitHub's" "$(on_github ow)" "$refs2"; fi
+  ow_reset "$owner"; argrun "${A1[@]}"
+  expect_eq "$label: one-word exit code equals two-word" "$rc2" "$RC"
+  expect_eq "$label: one-word output equals two-word" "$out2" "$OUT"
+  expect_eq "$label: one-word forge state equals two-word" "$refs2" "$(on_forge "$owner/ow")"
+}
+mkorigin ow; set_list ow
+W="$T/work-ow"
+OPTS=(--github --forge-url --forge-owner --owner-type --workdir)
+VALS=(acme "$FORGE/" acme org "$W")
+A2=() A1=()
+for i in "${!OPTS[@]}"; do A2+=("${OPTS[$i]}" "${VALS[$i]}"); A1+=("${OPTS[$i]}=${VALS[$i]}"); done
+pair_case "one-word, every value option" acme 0
+for i in "${!OPTS[@]}"; do  # one option in one word, the rest in two
+  A1=()
+  for j in "${!OPTS[@]}"; do
+    if [ "$i" = "$j" ]; then A1+=("${OPTS[$j]}=${VALS[$j]}"); else A1+=("${OPTS[$j]}" "${VALS[$j]}"); fi
+  done
+  pair_case "one-word ${OPTS[$i]}" acme 0
+done
+A2=(--github acme --forge-url "$FORGE" --forge-owner "$ADMIN" --owner-type user --workdir "$W")
+A1=(--github=acme --forge-url="$FORGE" --forge-owner="$ADMIN" --owner-type=user --workdir="$W")
+pair_case "one-word --owner-type=user" "$ADMIN" 0
+A2=(--github acme --forge-url "$FORGE" --workdir "$T/work=ow")
+A1=(--github=acme --forge-url="$FORGE" --workdir="$T/work=ow")
+pair_case "one-word value holding '='" acme 0
+expect_eq "one-word value holding '=': the mirror is in that directory" yes "$([ -d "$T/work=ow/ow.git" ] && echo yes || echo no)"
+# an empty value in one word fails, or falls back to the default, exactly as an empty second word
+for i in "${!OPTS[@]}"; do
+  A2=() A1=()
+  for j in "${!OPTS[@]}"; do
+    if [ "$i" = "$j" ]; then A2+=("${OPTS[$j]}" ""); A1+=("${OPTS[$j]}="); else A2+=("${OPTS[$j]}" "${VALS[$j]}"); A1+=("${OPTS[$j]}" "${VALS[$j]}"); fi
+  done
+  case ${OPTS[$i]} in --forge-owner|--workdir) want=0 ;; *) want=1 ;; esac
+  pair_case "empty ${OPTS[$i]}=" acme "$want"
+done
+ow_reset acme; argrun --github= --forge-url "$FORGE" --workdir "$W"
+expect_has "empty --github=: the required-option message" "--github and --forge-url are required" "$OUT"
+argrun --github acme --forge-url "$FORGE" --workdir "$W" --owner-type=
+expect_has "empty --owner-type=: the org-or-user message" "--owner-type must be org or user" "$OUT"
+# the word after a two-word value option is its value, even when it looks like --name=value
+argrun --github acme --forge-url "$FORGE" --workdir "$W" --dry-run --forge-owner --owner-type=user
+expect_eq "value word --owner-type=user after --forge-owner: exit 0" 0 "$RC"
+expect_has "value word --owner-type=user after --forge-owner: it is the forge owner" "would mirror acme/ow -> --owner-type=user/ow" "$OUT"
+# flag options take no value, and an unknown option in one word is still unknown
+for f in --user --include-archived --lfs --dry-run --only-existing --overwrite-forge --foo; do
+  v=1; [ "$f" = --foo ] && v=bar
+  mark=$(wc -l <"$T/shim/argv.log")
+  argrun --github acme --forge-url "$FORGE" --workdir "$W" "$f=$v"
+  expect_eq "$f=$v: exit 1" 1 "$RC"
+  expect_has "$f=$v: rejected as an unknown argument" "unknown argument: $f=$v" "$OUT"
+  expect_eq "$f=$v: no curl or git was started" "" "$(argv_since "$mark")"
+done
+ow_reset acme; ow_reset "$ADMIN"
+
 printf '\n%d passed, %d failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]

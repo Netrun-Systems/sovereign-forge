@@ -22,6 +22,8 @@
 #   --overwrite-forge   old behaviour: push --mirror unconditionally, so commits, branches and
 #                       tags that exist only on the forge are DELETED. Default is to refuse
 #                       (see below).
+# Each option that takes a value also accepts it in one word: --github=ORG, --forge-url=URL,
+# --forge-owner=NAME, --owner-type=org|user, --workdir=DIR.
 #
 # Default safety: before pushing a repository the script compares the forge's refs with
 # GitHub's. If the forge holds a commit that is not an ancestor of GitHub's tip of the same
@@ -36,6 +38,19 @@ HERE="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 GH_OWNER="" FORGE_URL="" FORGE_OWNER="" OWNER_TYPE=org GH_IS_USER=0 WORKDIR="" ARCHIVED=0 LFS=0 DRY=0
 ONLY_EXISTING=0 OVERWRITE=0
 GITHUB_API=${GITHUB_API:-https://api.github.com}
+# Split --name=value into two words for the options that take a value, before the arguments are
+# parsed. The word after a two-word value option is a value and is passed on as it is.
+args=() is_value=0
+for a in "$@"; do
+  if [ "$is_value" = 1 ]; then args+=("$a"); is_value=0; continue; fi
+  case $a in
+    --github=*|--forge-url=*|--forge-owner=*|--owner-type=*|--workdir=*) args+=("${a%%=*}" "${a#*=}") ;;
+    --github|--forge-url|--forge-owner|--owner-type|--workdir) args+=("$a"); is_value=1 ;;
+    *) args+=("$a") ;;
+  esac
+done
+set -- ${args[@]+"${args[@]}"}
+unset args is_value a
 while [ $# -gt 0 ]; do
   case $1 in
     --github) GH_OWNER=$2; shift 2 ;;

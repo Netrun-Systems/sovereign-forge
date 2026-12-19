@@ -1,6 +1,6 @@
 # TODO
 
-Open work on the kit, as of 2026-12-08 (the Tests section was last edited on 2026-12-16; the assertion counts quoted in it are older and were not re-measured). Work that is finished and verified is recorded in the README's [Verification status](README.md#verification-status), not here. Nothing in this file is a secret, and it names no host, repository or person.
+Open work on the kit, as of 2026-12-08 (the Known defects section was last edited on 2026-12-19 and the Tests section on 2026-12-16; the assertion counts quoted in the Tests section are older and were not re-measured). Work that is finished and verified is recorded in the README's [Verification status](README.md#verification-status), not here. Nothing in this file is a secret, and it names no host, repository or person.
 
 ## Verify on the next real run
 
@@ -11,7 +11,6 @@ The first nightly run of `verify-heads.sh` and of the real mirror with the token
 ## Known defects
 
 - [ ] `verify-heads.sh`: when a git call runs into its 120 s limit, `timeout --foreground` ends `git` only. Its `git-remote-http` helper keeps running for as long as the server sends more than 1000 bytes/s, and then for up to about 60 s more, until the low-speed limit ends it. `timeout` itself returns at the limit, so the script is not held up. Measured on 2026-12-08: a helper gone 94 s past the limit in one case, and still running 210 s past it in another (README, [Checked, 2026-12-04](README.md#checked-2026-12-04-signals-during-a-run)). This came with the 2026-12-04 fix that lets a signal to the process group reach git.
-- [ ] `mirror-from-github.sh`: its value options are recognised only in the two-word form (`--owner-type user`, not `--owner-type=user`); a one-word form is rejected as an unknown argument. `verify-heads.sh` accepts both since 2026-12-03.
 
 ## Tests
 
